@@ -1,0 +1,136 @@
+#!/bin/sh
+# freewrt-sta-keepalive — wake stuck WiFi STAs by sending deauth.
+#
+# Field-observed bug on cheap STBs (Android TV / IPTV box): the STA's
+# 802.11 association stays alive (NIC periodically wakes to listen for
+# beacons) but its TCP/IP stack goes into deep power-save and stops
+# answering IP-layer probes. Symptom: hostapd reports authorized=yes,
+# inactive_time tiny, signal good — but ping/DNS/HTTP from the LAN
+# fail 100% until the user manually toggles WiFi on the TV.
+#
+# Root cause is on the STB side; we can't fix the firmware. But we CAN
+# trigger a wake-up: an explicit deauth from the AP forces wpa_supplicant
+# on the STB to drop the link and walk the full reassociation flow,
+# which side-effects the TCP/IP stack out of sleep. Verified live: a
+# stuck TV box (12:3e:..) recovered within 4 s of `ubus call hostapd
+# del_client {"addr":..., "reason":4, "deauth":true}`.
+#
+# v2 fix: enumerate ALL hostapd ifaces (2.4G + 5G + extra SSIDs) instead
+# of hardcoding phy0-ap0. Previous version missed every 5G client.
+#
+# v3 fix — stop kicking healthy clients. v2 treated a single failed ping
+# as proof the stack was dead, so any device that simply drops ICMP got
+# deauthed every cooldown period. Field evidence 2026-08-17: a phone at
+# 192.168.11.106 was kicked 6 times in one log window while holding 17
+# live conntrack entries and moving 24 KB in 10 s — it just never answers
+# echo requests (its ICMP conntrack entry sat [UNREPLIED] throughout).
+# Across five clients the script had fired 28 deauths, none of them stuck.
+#
+# The discriminator we actually want is the one the header describes: a
+# dead TCP/IP stack stops moving bytes. So the primary signal is now the
+# 802.11 rx+tx byte counters, which keep climbing for an ICMP-silent but
+# healthy client and flatline for a genuinely wedged one. Ping is demoted
+# to a secondary confirmation, and both must fail for FAIL_THRESHOLD
+# consecutive rounds before we touch anyone. Cost: a stuck STB now waits
+# ~60 s instead of ~20 s for rescue, which is irrelevant to a box that is
+# already wedged.
+
+PROBE_INTERVAL=20
+PING_TIMEOUT=2
+FAIL_THRESHOLD=3      # consecutive bad rounds before deauth (~60 s)
+DEAUTH_COOLDOWN=300   # with 3-round confirmation, retrying sooner is pointless
+LEASE_FILE=/tmp/dhcp.leases
+LOG_TAG=freewrt-sta-keepalive
+STATE_DIR="${FREEWRT_KEEPALIVE_DIR:-/tmp/freewrt-keepalive}"
+
+mkdir -p "$STATE_DIR"
+log() { logger -t "$LOG_TAG" "$*"; }
+now() { date +%s; }
+
+# MAC → filename-safe key
+key() { echo "$1" | tr ':' '-'; }
+
+# Enumerate hostapd-managed APs from ubus (covers phy0-ap0/phy1-ap0/etc.)
+list_aps() {
+    ubus list 2>/dev/null | sed -n 's|^hostapd\.||p'
+}
+
+# Sum of rx+tx bytes for a STA, or empty if the counters aren't readable.
+sta_bytes() {
+    iw dev "$1" station get "$2" 2>/dev/null | awk '
+        /^[[:space:]]*rx bytes:/ { rx = $3 }
+        /^[[:space:]]*tx bytes:/ { tx = $3 }
+        END { if (rx != "" && tx != "") print rx + tx }
+    '
+}
+
+lease_ip() {
+    [ -f "$LEASE_FILE" ] || return 1
+    awk -v m="$1" '$2 == m { print $3; exit }' "$LEASE_FILE"
+}
+
+deauth_sta() {
+    ubus call "hostapd.$2" del_client \
+        "{\"addr\":\"$1\",\"reason\":4,\"deauth\":true}" 2>/dev/null
+}
+
+cooldown_ok() {
+    local stamp="$STATE_DIR/$(key "$1").deauth"
+    [ -f "$stamp" ] || return 0
+    [ $(( $(now) - $(cat "$stamp") )) -ge "$DEAUTH_COOLDOWN" ]
+}
+
+probe_once() {
+    local ap mac k bytes_file fail_file bytes prev ip fails
+    for ap in $(list_aps); do
+        for mac in $(iw dev "$ap" station dump 2>/dev/null | awk '/^Station/ { print $2 }'); do
+            k=$(key "$mac")
+            bytes_file="$STATE_DIR/$k.bytes"
+            fail_file="$STATE_DIR/$k.fails"
+
+            bytes=$(sta_bytes "$ap" "$mac")
+            prev=$(cat "$bytes_file" 2>/dev/null)
+            [ -n "$bytes" ] && echo "$bytes" > "$bytes_file"
+
+            # Counters moved (or aren't readable) → the stack is alive.
+            # This alone spares every ICMP-silent but healthy client.
+            if [ -z "$bytes" ] || [ -z "$prev" ] || [ "$bytes" != "$prev" ]; then
+                rm -f "$fail_file"
+                continue
+            fi
+
+            # Counters flat. Idle-but-healthy looks the same, so confirm
+            # with ping before counting this round against the STA.
+            ip=$(lease_ip "$mac")
+            if [ -n "$ip" ] && ping -c 1 -W "$PING_TIMEOUT" "$ip" >/dev/null 2>&1; then
+                rm -f "$fail_file"
+                continue
+            fi
+
+            fails=$(( $(cat "$fail_file" 2>/dev/null || echo 0) + 1 ))
+            echo "$fails" > "$fail_file"
+            [ "$fails" -ge "$FAIL_THRESHOLD" ] || continue
+            cooldown_ok "$mac" || continue
+
+            log "STA $mac (${ip:-no-lease}) on $ap: no traffic and no ping for ${fails} rounds — sending deauth"
+            deauth_sta "$mac" "$ap"
+            echo "$(now)" > "$STATE_DIR/$k.deauth"
+            rm -f "$fail_file"
+        done
+    done
+}
+
+# tick mode: probe once when PROBE_INTERVAL has elapsed, then return;
+# scheduled by freewrt-daemon. The gate is a timestamp file and the failure
+# counts live in $STATE_DIR, so both survive across processes. No argument
+# still runs the old resident loop (old init compatibility).
+if [ "$1" = tick ]; then
+    last=$(cat "$STATE_DIR/last" 2>/dev/null || echo 0)
+    [ $(( $(now) - last )) -ge "$PROBE_INTERVAL" ] || exit 0
+    now > "$STATE_DIR/last"
+    probe_once
+    exit 0
+fi
+
+log "started: probe=${PROBE_INTERVAL}s threshold=${FAIL_THRESHOLD} cooldown=${DEAUTH_COOLDOWN}s aps=$(list_aps | tr '\n' ',' | sed 's/,$//')"
+while :; do probe_once; sleep "$PROBE_INTERVAL"; done

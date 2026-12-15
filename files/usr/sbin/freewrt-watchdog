@@ -1,0 +1,493 @@
+#!/bin/sh
+# FREEWRT Watchdog — called by freewrt-daemon every 10 s as a tick; runs one round every 30 s on its own cadence.
+# 1. Tunnel process dead -> freewrt-vpn ensure brings it back (with restart cooldown).
+# 2. Layered DNS self-healing: probe the in-tunnel upstream and dnsmasq separately; fix the layer that is broken.
+# 3. Every 300 s, recheck credentials via the provider's provider_check (interface: docs/provider.md):
+#    credentials rejected -> stop the tunnel, no retry until the config changes; temporary failure -> keep running.
+# 4. Pull component updates once a day at 04:00 local time (freewrt-components skips itself when the channel is unconfigured).
+#
+# This file was renamed from freewrt-auth-check: account verification, site heartbeats and telemetry probes
+# all left the core. Credentials belong to the provider (provider_check); the core knows no website API.
+
+LOG_FILE="/var/log/freewrt-watchdog.log"
+# Directory holding provider credential files; provider_fingerprint scans it (overridable in tests).
+CONF_DIR="${FREEWRT_WATCHDOG_CONFDIR:-/etc/freewrt}"
+# Kept in sync with freewrt-vpn: the in-tunnel DNS landing point for outbound mode is written here.
+GFWLIST_CONF=/etc/freewrt/dnsmasq.d/gfwlist.conf
+
+# MOCK mode: tests source the script and drive helpers via env.
+# FREEWRT_AUTH_CHECK_* are the pre-rename names, kept as fallbacks so installed tests/scripts need not change with it.
+FREEWRT_WATCHDOG_MOCK="${FREEWRT_WATCHDOG_MOCK:-${FREEWRT_AUTH_CHECK_MOCK:-0}}"
+
+# Provider recheck interval (seconds). The provider_check contract is "at most once per 300 s", so this is
+# hard-coded, not UCI: a former check_interval was a fake switch (read only into a log line), and whoever
+# changed it believed the cadence changed when it did not. No such switches any more.
+CHECK_INTERVAL=300
+# Pull components once a day at this hour in **router-local time**.
+#
+# Why this exists: freewrt-components is called only once, at freewrt-vpn **start**. A router that runs fine
+# and never reboots for months would **never receive updates**.
+#
+# It hangs off the watchdog, not cron: the crontab lives in the image, so a new line reaches only freshly flashed
+# machines, while this script is /usr/sbin/freewrt-* and **the component channel can update it** — the fix ships itself to installed machines.
+COMPONENT_PULL_HOUR=4
+# The day-crossing marker must be **on disk**: after a reboot the in-memory variable is gone, and still being
+# inside the 04:00 window would pull again and possibly restart again — a boot loop.
+COMPONENT_DAY_FILE=/etc/freewrt/.component-day
+
+RECONNECT_INTERVAL=30
+# Minimum seconds between successive freewrt-vpn restarts we trigger. Prevents
+# a thrash loop where the watchdog re-kicks before procd has finished the
+# previous spawn, which on slow routers made the stack look permanently down.
+RESTART_MIN_INTERVAL=45
+# Consecutive DNS-probe failures before we restart a DNS daemon. Process-
+# liveness alone misses "alive but hung" — e.g. tunnel up but the upstream
+# resolver on the un side is wedged. We need a functional probe with
+# per-layer recovery rather than relying on procd respawn (which only
+# fires on process death).
+DNS_FAIL_THRESHOLD=3
+# The DNS probe only checks "does the resolver answer"; any name works, so use a reserved domain pointing at no real service.
+DNS_PROBE_HOST="example.com"
+
+log() {
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1" >> "$LOG_FILE"
+    # Keep log from growing too large
+    local lines=$(wc -l < "$LOG_FILE" 2>/dev/null || echo 0)
+    if [ "$lines" -gt 500 ]; then
+        tail -200 "$LOG_FILE" > "$LOG_FILE.tmp"
+        mv "$LOG_FILE.tmp" "$LOG_FILE"
+    fi
+}
+
+# busybox flock supports only [-sxun], **no -w** (field lesson: `flock -w 25 9` returned 1 at once while the log
+# falsely claimed "lock held 25 s", and every router's watchdog exited, leaving nobody on watch).
+# Bounded waiting is implemented here by polling with -n.
+# Usage: flock_wait <fd> <seconds>; returns 0 with the lock held.
+flock_wait() {
+    local fd="$1" max="$2" i=0
+    while [ "$i" -lt "$max" ]; do
+        flock -n "$fd" && return 0
+        sleep 1
+        i=$((i+1))
+    done
+    return 1
+}
+
+# Is the in-tunnel DNS actually in use right now?
+#
+# Two normal shapes, both must be recognised:
+#   Inbound mode: dnsmasq's whole main upstream is the in-tunnel DNS (uci server carries '#').
+#   Outbound mode: the main upstream is the local WAN DNS (**that is correct** — domestic names must resolve to
+#         domestic IPs for freewrt_domestic to match them direct), and in-tunnel DNS hangs only off the gfwlist.
+# Recognising only the first shape marks outbound routers as permanently "stuck on fallback", running an empty
+# configure_dns every 30 s (seen in the field, log spam across two releases before it was cleaned up).
+tunnel_dns_in_use() {
+    uci -q get dhcp.@dnsmasq[0].server 2>/dev/null | grep -q '#' && return 0
+    grep -q '^server=/.*#' "$GFWLIST_CONF" 2>/dev/null && return 0
+    return 1
+}
+
+# The router's UTC offset (seconds). The system timezone is GMT0 (firmware default, never set), so `date +%H`
+# cannot be trusted directly. Convert by the WAN-detected country instead, **without changing the system timezone**:
+# 24 countries' DST rules baked into firmware — one wrong rule skews a full year by an hour, unfixably.
+#
+# ⚠️ No DST handling; off by at most 1 hour. Enough for a "small-hours maintenance window"; true precision
+#    would need the provider to send it down, not worth a round trip.
+tz_offset_seconds() {
+    case "$(uci -q get freewrt.vpn.country 2>/dev/null | tr 'A-Z' 'a-z')" in
+        cn|hk|tw|sg|my|ph) echo 28800 ;;   # UTC+8
+        jp|kr)             echo 32400 ;;   # UTC+9
+        au)                echo 36000 ;;   # UTC+10 (east, DST ignored)
+        th|id|vn)          echo 25200 ;;   # UTC+7
+        in)                echo 19800 ;;   # UTC+5:30
+        ae)                echo 14400 ;;   # UTC+4
+        ru|tr)             echo 10800 ;;   # UTC+3
+        de|fr|nl|se|no|dk|ch|at|hu|ro|it|es|pl|cz) echo 3600 ;;   # UTC+1
+        uk|is|pt|ie)       echo 0 ;;
+        br)                echo -10800 ;;
+        us|ca)             echo -18000 ;;  # east, DST ignored
+        mx)                echo -21600 ;;
+        *)                 echo 0 ;;       # undetectable: treat as UTC
+    esac
+}
+
+# Pull components; make the update take effect; reboot the machine only if it cannot.
+#
+# "Take effect" = restart freewrt-vpn. Init scripts re-exec on every call, so the newly pulled scripts are
+# immediately the running ones; no need to wait for the next boot.
+# "Reboot the machine" is a last resort: only when the tunnel is still down 2 minutes after the service restart,
+# and at most once a day (the date marker is written before the pull, so a reboot cannot retrigger it).
+component_pull_and_apply() {
+    local before after i
+
+    # The gfwlist refreshes in this same run.
+    #
+    # ⚠️ Do not rely on crontab: the weekly cron lives in the **image**, while the component channel ships only
+    #    /usr/sbin/freewrt-* and /etc/init.d/freewrt-* — installed routers get scripts, never the cron.
+    #    The list would freeze at its first fetch. Hanging it here reaches every machine that receives component updates.
+    #    (kept with the block above)
+    [ -x /usr/sbin/freewrt-gfwlist-refresh ] && \
+        /usr/sbin/freewrt-gfwlist-refresh >/dev/null 2>&1
+
+    before=$(cat /overlay/freewrt/components/scripts.version 2>/dev/null)
+    /usr/sbin/freewrt-components >/dev/null 2>&1
+    after=$(cat /overlay/freewrt/components/scripts.version 2>/dev/null)
+
+    if [ "$before" = "$after" ]; then
+        log "组件已是最新（${after:-无}）"
+        return 0
+    fi
+    log "组件更新 ${before:-无} → ${after:-无}，重启 VPN 使其生效"
+    /etc/init.d/freewrt-vpn restart >/dev/null 2>&1
+
+    # Cross-border handshakes can be slow; 30 s without a tunnel is normal. Allow the full 2 minutes before judging it dead.
+    i=0
+    while [ "$i" -lt 12 ]; do
+        sleep 10
+        if is_stack_running; then
+            log "更新后隧道正常（$after）"
+            return 0
+        fi
+        i=$((i + 1))
+    done
+
+    log "更新后 120 秒隧道仍未恢复 — 重启路由器"
+    sync
+    reboot
+}
+
+is_stack_running() {
+    local run="${FREEWRT_WATCHDOG_RUN:-${FREEWRT_AUTH_CHECK_RUN:-/var/run/freewrt-rmesh}}"
+    if [ "$FREEWRT_WATCHDOG_MOCK" = "1" ]; then
+        if [ "${FREEWRT_WATCHDOG_AUTO_MESH:-$FREEWRT_AUTH_CHECK_AUTO_MESH}" = "1" ]; then
+            [ "${FREEWRT_WATCHDOG_MESH_UP:-$FREEWRT_AUTH_CHECK_MESH_UP}" = "1" ]
+        else
+            [ "${FREEWRT_WATCHDOG_OPENVPN_RUNNING:-$FREEWRT_AUTH_CHECK_OPENVPN_RUNNING}" = "1" ]
+        fi
+        return
+    fi
+    # With "pick the fastest line automatically" on, freewrt-exitsel deliberately stops OpenVPN and runs
+    # mesh-only — that is not a dead tunnel, it is by design. This watchdog originally recognised only
+    # OpenVPN+tun0 and judged "process not up" as "stack dead", restarting the OpenVPN exitsel had just
+    # stopped, every round — the two fighting. The test now reads the mode freewrt-exitsel itself records:
+    # in mesh mode, healthy = et-mesh present and the first exit-nodes candidate reachable (reusing exitsel's
+    # own runtime files, no new probe logic); otherwise the usual openvpn+tun0 test.
+    # (kept with the block above)
+    if [ "$(uci -q get freewrt.vpn.auto_region)" = "1" ] \
+       && [ "$(cat "$run/exit-mode" 2>/dev/null)" = mesh ]; then
+        ip link show et-mesh >/dev/null 2>&1 && [ -s "$run/exit-nodes" ]
+        return
+    fi
+    # "Running" = the openvpn process exists + tun0 has an address (it ifconfigs itself). That is all.
+    #
+    # History: finer "zombie" tests (ESTAB connections, tun0 byte counters) all false-fired on healthy machines
+    # and sent the watchdog into empty restart loops. "Process up but tunnel silently dead" shows up as DNS
+    # probe failure, which check_and_heal_dns handles by restarting. OpenVPN is the only main tunnel.
+    pgrep openvpn >/dev/null 2>&1 && \
+        ip -4 addr show tun0 2>/dev/null | grep -q "inet "
+}
+
+# ── Provider credential recheck (provider_check) ─────────────────────
+# Config fingerprint: provider name + all freewrt UCI + credential file contents. Any change counts as a config change.
+# Only the hash is kept; contents never reach logs or the state file (they may hold passwords).
+provider_fingerprint() {
+    {
+        uci -q get freewrt.main.provider 2>/dev/null
+        uci export freewrt 2>/dev/null
+        md5sum "$CONF_DIR"/*.ovpn "$CONF_DIR"/*.auth 2>/dev/null
+    } | md5sum | cut -d' ' -f1
+}
+
+# One round every 300 s. Exit-code contract (docs/provider.md):
+#   0 all good; 1 credentials rejected -> stop the tunnel, no retry until the config changes; 2 temporary failure -> keep running.
+# "No retry until the config changes" rides on rejected_fp: a rejection records the config fingerprint, and while
+# it is unchanged the watchdog neither rechecks nor lets the tunnel be restarted below (judged in watchdog_once).
+handle_provider_check() {
+    local fp rc
+    fp=$(provider_fingerprint)
+    if [ -n "$rejected_fp" ] && [ "$fp" = "$rejected_fp" ]; then
+        return 0
+    fi
+    "${FREEWRT_PROVIDER_BIN:-/usr/sbin/freewrt-provider}" provider_check
+    rc=$?
+    case "$rc" in
+        0)
+            rejected_fp=""
+            ;;
+        1)
+            log "服务商凭据被拒（provider_check=1）— 停隧道，配置变更前不重试"
+            rejected_fp="$fp"
+            "${FREEWRT_VPN_INIT:-/etc/init.d/freewrt-vpn}" stop 2>/dev/null
+            ;;
+        *)
+            log "服务商检查临时失败（provider_check=$rc）— 保持运行，下一轮再查"
+            ;;
+    esac
+}
+
+UN_DNS_IP=""
+UN_DNS_PORT=""
+# The Layer-1 probe target is fixed to the in-tunnel DNS port.
+#
+# This restores Layer 1's original meaning: one query verifies the whole dnsmasq -> tunnel -> exit-node-resolver
+# chain, so failure means the tunnel is at fault and the remedy (restart freewrt-vpn) matches.
+#
+# The probe target must not be hard-coded: in-tunnel DNS is the exit node's own resolver (tunnel peer:53), and
+# probing a hard-coded port on an OpenVPN line fails forever — while the remedy is "restart the tunnel", a
+# pointless restart loop (measured at one per 1.5 minutes). Use the upstream configure_dns just wrote for
+# dnsmasq: that is the definition of "in-tunnel DNS" itself, and two copies would inevitably drift.
+refresh_dns_probe_target() {
+    local up
+    up=$(uci -q get dhcp.@dnsmasq[0].server 2>/dev/null | tr ' ' '\n' | grep '#' | head -1)
+    if [ -n "$up" ]; then
+        UN_DNS_IP="${up%%#*}"
+        UN_DNS_PORT="${up##*#}"
+        return
+    fi
+    # Outbound mode: the main upstream **should be** the local WAN DNS (domestic names resolve to domestic IPs
+    # so freewrt_domestic matches them direct); in-tunnel DNS lives only in the gfwlist's server=/domain/IP#PORT.
+    # Reading only uci server finds no '#' and skips probing entirely — **outbound routers would have no tunnel
+    # health check at all** (measured on real hardware). This adds the second source.
+    # (kept with the block above)
+    up=$(grep -h -m1 '^server=/' "$GFWLIST_CONF" 2>/dev/null | sed 's|.*/||')
+    case "$up" in
+        *"#"*)
+            UN_DNS_IP="${up%%#*}"
+            UN_DNS_PORT="${up##*#}"
+            return ;;
+    esac
+    # When no in-tunnel upstream can be found (dnsmasq currently points at the WAN fallback), **skip this probe**
+    # and never fall back to a hard-coded address: right after every restart the tunnel is not built yet and
+    # configure_dns sets the upstream to WAN first; probing a hard-coded port then necessarily fails, the remedy
+    # is "restart the tunnel", and the tunnel being built gets knocked down forever (measured on real hardware).
+    # Whether the tunnel lives is is_stack_running's job; this layer need not judge it.
+    UN_DNS_IP=""
+    UN_DNS_PORT=""
+}
+
+# Probe each DNS layer independently and restart the actual faulty daemon.
+# Call once per watchdog round. Requires `now` to be set by the caller.
+check_and_heal_dns() {
+    # Tunnel alive but dnsmasq still on the WAN fallback -> reconfigure DNS only, **never restart the tunnel**.
+    # This is the necessary companion to "skip the probe when no in-tunnel upstream": after skipping, nothing
+    # else would switch the upstream back to the tunnel, and DNS would sit on fallback forever.
+    # ⚠️ In outbound mode "main upstream is WAN DNS" is the **correct** state, not fallback: blocked names go
+    # gfwlist->tunnel, the rest local. Judging by '#' in uci server alone misreads it as fallback and runs an
+    # empty dnsfix every 30 s (field log spam). The test adds the gfwlist: only when neither holds a tunnel landing point is it truly fallback.
+    # (kept with the block above)
+    if is_stack_running && ! tunnel_dns_in_use; then
+        log "隧道在跑但 dnsmasq 仍指 WAN 兜底 — 重配 DNS（不重启隧道）"
+        /etc/init.d/freewrt-vpn dnsfix >/dev/null 2>&1
+    fi
+
+    refresh_dns_probe_target
+    if [ -z "$UN_DNS_IP" ] || [ -z "$UN_DNS_PORT" ]; then
+        # Provider not ready, tunnel not up: no upstream to probe. Judge no fault, and above all do not restart the tunnel.
+        # (kept with the line above)
+        return
+    fi
+
+    # Layer 1: the upstream resolver (in-tunnel DNS, i.e. tunnel peer:53). Down means the whole chain is dead; Layer 2 need not probe.
+    # The remedy is restarting the tunnel (freewrt-vpn) — the peer has nothing this machine can "restart".
+    if nslookup -timeout=3 -port=$UN_DNS_PORT "$DNS_PROBE_HOST" $UN_DNS_IP >/dev/null 2>&1; then
+        un_dns_fails=0
+        # Upstream healthy but dnsmasq still on the WAN fallback (configure_dns ran before the tunnel was built
+        # at boot and picked wan_dns) -> rerun configure_dns to switch it back to the tunnel.
+        # ⚠️ In outbound mode uci server holds **no** tunnel target (it is in the gfwlist); comparing uci server
+        # alone judges the normal steady state as fallback and reruns configure_dns every round. The shared test covers this case.
+        # (kept with the block above)
+        local cur_server
+        cur_server=$(uci -q get dhcp.@dnsmasq[0].server)
+        if ! echo "$cur_server" | grep -q "${UN_DNS_IP}#${UN_DNS_PORT}" && \
+           ! grep -q "^server=/.*${UN_DNS_IP}#${UN_DNS_PORT}\$" "$GFWLIST_CONF" 2>/dev/null; then
+            log "upstream ${UN_DNS_IP}#${UN_DNS_PORT} healthy but dnsmasq on fallback (server=$cur_server) — re-running configure_dns"
+            ( . /etc/init.d/freewrt-vpn; configure_dns ) >/dev/null 2>&1
+        fi
+    else
+        un_dns_fails=$((un_dns_fails + 1))
+        log "upstream ${UN_DNS_IP}#${UN_DNS_PORT} DNS probe #$un_dns_fails/$DNS_FAIL_THRESHOLD failed"
+        if [ "$un_dns_fails" -ge "$DNS_FAIL_THRESHOLD" ] && \
+           [ $((now - last_un_dns_restart)) -ge "$RESTART_MIN_INTERVAL" ]; then
+            log "upstream ${UN_DNS_IP}#${UN_DNS_PORT} unresponsive — /etc/init.d/freewrt-vpn restart (likely tunnel issue)"
+            /etc/init.d/freewrt-vpn restart 2>/dev/null
+            last_un_dns_restart=$now
+            un_dns_fails=0
+        fi
+        return
+    fi
+
+    # Layer 2: dnsmasq on 127.0.0.1:53. Only reached if the tunnel upstream
+    # answered. A failure here is USUALLY dnsmasq-local (hung after config
+    # reload, etc.) — but not always: Layer 1 probes the tunnel/mesh DNS,
+    # while dnsmasq's DEFAULT upstream in forward mode is the WAN ISP
+    # resolver, a different path entirely. Field case:
+    # the mesh default route sent the ISP resolver out an overseas exit,
+    # every default query timed out, dnsmasq hit its concurrent-query cap
+    # and stopped answering. Layer 1 said "upstream OK", Layer 2 failed,
+    # and the watchdog restarted dnsmasq in a loop that could never help.
+    if nslookup -timeout=3 "$DNS_PROBE_HOST" 127.0.0.1 >/dev/null 2>&1; then
+        dnsmasq_fails=0
+        [ -f /tmp/freewrt-dns-emergency-wan ] && {
+            rm -f /tmp/freewrt-dns-emergency-wan
+            log "dnsmasq healthy again — emergency WAN-DNS flag cleared"
+        }
+    else
+        # Tell "dnsmasq hung" apart from "dnsmasq's default upstream unreachable": probe the default upstream
+        # directly (the uci server entry without '#', i.e. the ISP resolver in outbound mode), over the very route
+        # dnsmasq itself would take. If it is down too, this is an upstream routing problem and restarting dnsmasq
+        # only thrashes (the root fix is freewrt-egress's ISP DNS host routes); if it answers while dnsmasq does
+        # not, dnsmasq truly hung — restart below. With no default upstream (inbound mode, where the upstream is
+        # the tunnel DNS and Layer 1 already covers it), skip this test and keep the original logic.
+        local def_up
+        def_up=$(uci -q get dhcp.@dnsmasq[0].server 2>/dev/null | tr ' ' '\n' | \
+            grep -v '#' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -1)
+        if [ -n "$def_up" ] && ! nslookup -timeout=3 "$DNS_PROBE_HOST" "$def_up" >/dev/null 2>&1; then
+            log "dnsmasq 不应答且默认上游 $def_up 也不可达（上游路由问题，非 dnsmasq 卡死）— 不重启 dnsmasq"
+            dnsmasq_fails=0
+            return
+        fi
+        dnsmasq_fails=$((dnsmasq_fails + 1))
+        log "dnsmasq probe #$dnsmasq_fails/$DNS_FAIL_THRESHOLD failed (upstream OK)"
+        if [ "$dnsmasq_fails" -ge "$DNS_FAIL_THRESHOLD" ] && \
+           [ $((now - last_dnsm_restart)) -ge "$RESTART_MIN_INTERVAL" ]; then
+            log "dnsmasq unresponsive — /etc/init.d/dnsmasq restart"
+            /etc/init.d/dnsmasq restart 2>/dev/null
+            last_dnsm_restart=$now
+            dnsmasq_fails=0
+            # Emergency fallback: if dnsmasq has been restarted at least once
+            # already and is STILL unreachable (this branch was hit again),
+            # the restart isn't curing it (config corruption / persistent
+            # ujail mount fail / OOM). Clients are dark, so accept the
+            # tradeoff: temporarily switch to WAN DHCP DNS so LAN at least
+            # resolves names. Layer-2 success branch above clears this flag
+            # and the next configure_dns round restores the tunnel upstream.
+            if [ -f /tmp/freewrt-dns-emergency-prev-fail ] && \
+               [ ! -f /tmp/freewrt-dns-emergency-wan ]; then
+                log "dnsmasq still dead after restart — emergency switch to WAN DHCP DNS (degraded mode)"
+                touch /tmp/freewrt-dns-emergency-wan
+                uci -q delete dhcp.@dnsmasq[0].server
+                uci -q delete dhcp.@dnsmasq[0].allservers
+                uci set dhcp.@dnsmasq[0].noresolv='0'
+                uci set dhcp.@dnsmasq[0].resolvfile='/tmp/resolv.conf.d/resolv.conf.auto'
+                uci commit dhcp
+                /etc/init.d/dnsmasq restart 2>/dev/null
+            fi
+            touch /tmp/freewrt-dns-emergency-prev-fail
+        fi
+    fi
+}
+
+# ── One watchdog round ───────────────────────────────────────────────
+# Cross-round state (restart cooldown, failure counts, recheck time, rejected fingerprint) lives in $WD_STATE; tick mode crosses processes through it.
+WD_STATE="${FREEWRT_WATCHDOG_STATE:-/var/run/freewrt-watchdog.state}"
+wd_state_reset() {
+    last_round=0; last_verify=0; last_restart=0; last_un_dns_restart=0; last_dnsm_restart=0
+    un_dns_fails=0; dnsmasq_fails=0; rejected_fp=""
+}
+wd_state_load() {
+    local v
+    wd_state_reset
+    read -r last_round last_verify last_restart last_un_dns_restart last_dnsm_restart un_dns_fails dnsmasq_fails rejected_fp \
+        < "$WD_STATE" 2>/dev/null
+    # A corrupt file (truncated, hand-edited) counts as absent: one extra round beats arithmetic blowing up the whole round.
+    # The first 7 fields must be numeric; the 8th is the rejected fingerprint (a hash string) — old state files lack it and read as empty.
+    for v in "$last_round" "$last_verify" "$last_restart" "$last_un_dns_restart" "$last_dnsm_restart" "$un_dns_fails" "$dnsmasq_fails"; do
+        case "$v" in ''|*[!0-9]*) wd_state_reset; return 0 ;; esac
+    done
+}
+wd_state_save() {
+    echo "$last_round $last_verify $last_restart $last_un_dns_restart $last_dnsm_restart $un_dns_fails $dnsmasq_fails $rejected_fp" \
+        > "$WD_STATE.tmp" && mv -f "$WD_STATE.tmp" "$WD_STATE"
+}
+
+watchdog_once() {
+    now=$(date +%s)
+
+    # DNS self-heal runs unconditionally — pre-login boot, post-logout,
+    # post-credential-failure all depend on DNS to recover.
+    # Layered probe: restart the actual faulty daemon, not the VPN stack.
+    check_and_heal_dns
+
+    # Pull components daily at 04:00 local. After DNS self-healing: pulling resolves names, so with DNS broken
+    # do not waste this chance (30 s later is still inside the 04:00 window).
+    #
+    # Not in the background: component_pull_and_apply must run pull -> restart -> verify in order; backgrounded,
+    # the watchdog would treat its mid-restart VPN as a fault and "rescue" it.
+    local_hour=$(( ( ( (now + $(tz_offset_seconds)) / 3600 ) % 24 + 24 ) % 24 ))
+    today=$(date -u +%Y%m%d)
+    if [ -x /usr/sbin/freewrt-components ] && \
+       [ "$local_hour" -eq "$COMPONENT_PULL_HOUR" ] && \
+       [ "$(cat "$COMPONENT_DAY_FILE" 2>/dev/null)" != "$today" ]; then
+        echo "$today" > "$COMPONENT_DAY_FILE"
+        component_pull_and_apply
+    fi
+
+    # Provider not ready (no config uploaded / no credentials filled): do not start the tunnel. DNS healing and
+    # component pulls continue; once the config is completed, the next round can start it.
+    "${FREEWRT_PROVIDER_BIN:-/usr/sbin/freewrt-provider}" provider_ready || return 0
+
+    # Credential recheck first: freshly rejected means stop the tunnel now, before the "process dead" branch below restarts it.
+    if [ $((now - last_verify)) -ge "$CHECK_INTERVAL" ]; then
+        last_verify=$now
+        handle_provider_check
+    fi
+
+    # Credentials rejected and config unchanged: this round ends here; do not start the tunnel.
+    if [ -n "$rejected_fp" ] && [ "$(provider_fingerprint)" = "$rejected_fp" ]; then
+        return 0
+    fi
+
+    # VPN stack watchdog — only triggers on actual process death now.
+    # DNS probe lives in check_and_heal_dns where it can distinguish
+    # tunnel-upstream-hung vs dnsmasq-hung vs default-upstream-unreachable.
+    if ! is_stack_running; then
+        elapsed_since_restart=$((now - last_restart))
+        if [ "$elapsed_since_restart" -lt "$RESTART_MIN_INTERVAL" ]; then
+            log "stack down but last restart was ${elapsed_since_restart}s ago — waiting"
+        else
+            log "VPN stack processes dead — calling freewrt-vpn ensure"
+            # Call directly; do not take freewrt-restart.lock first. restart() serialises itself: with the lock
+            # held it only registers a pending restart, run after the holder finishes. A caller holding the lock
+            # first makes restart() collide with the caller itself — every watchdog-initiated restart was refused
+            # this way for days (one tunnel stayed dead about 52 minutes).
+            # ensure: with a restart already running (boot() or someone else just started one), leave it to them; do not register a duplicate run.
+            "${FREEWRT_VPN_INIT:-/etc/init.d/freewrt-vpn}" ensure 2>/dev/null
+            last_restart=$now
+        fi
+    elif ip link show tun0 >/dev/null 2>&1; then
+        # Stack up — ensure tun0 default routes are still in place. They
+        # disappear whenever the tunnel process is respawned (tun device
+        # is recreated fresh) and start_service's one-shot poll already
+        # exited. Missing routes = clients silently fall back to WAN and
+        # think VPN is broken.
+        ip route show 0.0.0.0/1 dev tun0 >/dev/null 2>&1 || \
+            ip route add 0.0.0.0/1 dev tun0 2>/dev/null
+        ip route show 128.0.0.0/1 dev tun0 >/dev/null 2>&1 || \
+            ip route add 128.0.0.0/1 dev tun0 2>/dev/null
+    fi
+}
+
+# tick: called by freewrt-daemon every 10 s; the watchdog still rounds at RECONNECT_INTERVAL (30 s), or gates
+# like "3 consecutive DNS failures" would silently compress to a third of their time.
+# Lock unavailable: skip this beat (the previous one is unfinished) — never wait, never stall freewrt-daemon.
+# A no-argument call also runs one tick: the old resident mode retired with the freewrt-auth init, and
+# freewrt-daemon is the only caller; a swapped script is new code next beat, no self-restart needed.
+cmd_tick() {
+    exec 9>"$WATCHDOG_LOCK"
+    flock -n 9 || return 0
+    wd_state_load
+    now=$(date +%s)
+    [ $((now - last_round)) -ge "$RECONNECT_INTERVAL" ] || return 0
+    last_round=$now
+    wd_state_save   # save once first: if freewrt-daemon timeout-kills this round, the next beat does not rerun immediately
+    watchdog_once
+    wd_state_save
+}
+
+WATCHDOG_LOCK="${FREEWRT_WATCHDOG_LOCK:-/var/lock/freewrt-watchdog.lock}"
+
+# Guard: don't run when the file is sourced for tests.
+if [ "$FREEWRT_WATCHDOG_MOCK" != "1" ]; then
+    cmd_tick
+    exit 0
+fi

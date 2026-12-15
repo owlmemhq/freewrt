@@ -1,0 +1,6 @@
+#!/bin/sh
+# Enable freewrt-daemon from first boot: init scripts copied in via files/
+# are not auto-enabled by the Image Builder, and the daemon's rmesh tick
+# (exit recovery) cannot wait for a login.
+/etc/init.d/freewrt-daemon enable
+exit 0

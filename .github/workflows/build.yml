@@ -1,0 +1,426 @@
+name: Build OpenWrt Firmware
+
+concurrency:
+  group: ${{ github.repository }}-${{ inputs.target }}
+  cancel-in-progress: true
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'Device profile ID from devices.tsv (e.g. x86_64, glinet_gl-mt3000)'
+        required: true
+        default: 'x86_64'
+        type: string
+      version:
+        description: 'Firmware version string (empty = build date, YYYYMMDD)'
+        required: false
+        default: ''
+        type: string
+      release:
+        description: 'Attach the firmware to a draft GitHub Release'
+        required: false
+        default: false
+        type: boolean
+      language:
+        description: 'LuCI language (e.g. en, zh_Hans, zh_Hant)'
+        required: false
+        default: 'en'
+        type: string
+      size:
+        description: 'Firmware size tier: auto (by flash size, the default), small (minimal) or full (extra diagnostic tools)'
+        required: false
+        default: 'auto'
+        type: string
+
+env:
+  DEBIAN_FRONTEND: noninteractive
+  OPENWRT_VERSION: "25.12.5"
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # draft release upload
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v6
+
+      - name: Resolve Device
+        env:
+          TARGET: ${{ inputs.target }}
+          SIZE_INPUT: ${{ inputs.size }}
+        run: |
+          # There is no per-device .config. devices.tsv records which devices are
+          # supported and which target/subtarget each belongs to; the package list
+          # is shared (packages/common.txt) and device-specific drivers come from
+          # the Image Builder profile's DEVICE_PACKAGES.
+          ID="$TARGET"
+          ROW=$(awk -F'\t' -v id="$ID" '$1==id {print; exit}' devices.tsv)
+          if [ -z "$ROW" ]; then
+            echo "ERROR: unsupported device: $TARGET"
+            echo "Supported devices are listed in devices.tsv ($(grep -vc '^#' devices.tsv) profiles)."
+            exit 1
+          fi
+          TGT=$(echo "$ROW" | cut -f2)
+          TARGET_ARCH="${TGT%%/*}"; SUBTARGET_SHORT="${TGT##*/}"
+          IB_PROFILE="$ID"
+          # Software-router profiles are called "generic" in the Image Builder;
+          # our IDs for them are synthesised as "<platform>_<subtarget>".
+          case "$ID" in x86_*|armsr_*|loongarch64_*) IB_PROFILE=generic ;; esac
+          PACKAGES=$(grep -vE '^\s*#|^\s*$' packages/common.txt | tr '\n' ' ')
+          # Size tier: only 16 MB flash devices get "small"; everything else
+          # (32 MB and up, eMMC/SD, software routers whose flash column is 0)
+          # gets "full". The flash column only ever holds 0 / 16 / 32 / 64 /
+          # 128 / 256 / 512 / 1024 / 2048 / 4096 / 8192 / emmc / sd, so the
+          # line is clean. Passing size=small or size=full forces the tier.
+          FLASH=$(echo "$ROW" | cut -f6)
+          [ "$FLASH" = 16 ] && AUTO_TIER=small || AUTO_TIER=full
+          case "${SIZE_INPUT:-auto}" in
+            full) TIER=full ;;
+            small) TIER=small ;;
+            *) TIER="$AUTO_TIER" ;;
+          esac
+          # Keep the small list aside: if a full image exceeds the firmware
+          # partition, the Build step retries once with it.
+          PACKAGES_SMALL="$PACKAGES"
+          if [ "$TIER" = full ]; then
+            EXTRA=$(grep -vE '^\s*#|^\s*$' packages/full-extra.txt | tr '\n' ' ')
+            # Entries starting with "-" remove a package by name instead of
+            # relying on the Image Builder's -pkg semantics (tcpdump and
+            # tcpdump-mini both provide /usr/sbin/tcpdump; keeping both
+            # fails the build).
+            for p in $EXTRA; do
+              case "$p" in -*) PACKAGES=$(printf ' %s ' "$PACKAGES" | sed "s/ ${p#-} / /g") ;; esac
+            done
+            PACKAGES="$PACKAGES $(printf '%s\n' $EXTRA | grep -v '^-' | tr '\n' ' ')"
+          fi
+          {
+            echo "SIZE_TIER=$TIER"
+            echo "DEVICE_ID=$ID"
+            echo "TARGET_ARCH=$TARGET_ARCH"
+            echo "SUBTARGET_SHORT=$SUBTARGET_SHORT"
+            echo "IB_PROFILE=$IB_PROFILE"
+            echo "IB_PACKAGES=$PACKAGES"
+            echo "IB_PACKAGES_SMALL=$PACKAGES_SMALL"
+          } >> $GITHUB_ENV
+          echo "Device $ID ($(echo "$ROW" | cut -f3-4)), platform $TGT, profile $IB_PROFILE"
+          echo "Flash ${FLASH:-?} MB -> auto tier $AUTO_TIER; using $TIER (size input '${SIZE_INPUT:-auto}')"
+          echo "Packages: $PACKAGES"
+
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq wget file gawk unzip rsync zstd
+
+      # The Image Builder tarball is cached per OpenWrt version + platform.
+      # It is ~200 MB from downloads.openwrt.org; the cache makes repeat
+      # builds of a platform start in seconds. GitHub evicts caches unused
+      # for 7 days, after which the next build downloads it again.
+      - name: Restore Image Builder Cache
+        id: ib_cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/imagebuilder.tar.zst
+          key: imagebuilder-${{ env.OPENWRT_VERSION }}-${{ env.TARGET_ARCH }}-${{ env.SUBTARGET_SHORT }}
+
+      - name: Download Image Builder
+        id: ib_download
+        run: |
+          IB_URL="https://downloads.openwrt.org/releases/${OPENWRT_VERSION}/targets/${TARGET_ARCH}/${SUBTARGET_SHORT}/openwrt-imagebuilder-${OPENWRT_VERSION}-${TARGET_ARCH}-${SUBTARGET_SHORT}.Linux-x86_64.tar.zst"
+          # Verify a restored cache entry before trusting it.
+          if [ -s $RUNNER_TEMP/imagebuilder.tar.zst ] && zstd -tq $RUNNER_TEMP/imagebuilder.tar.zst; then
+            echo "Image Builder: using cache ($(du -h $RUNNER_TEMP/imagebuilder.tar.zst | cut -f1))"
+          else
+            echo "Downloading: $IB_URL"
+            rm -f $RUNNER_TEMP/imagebuilder.tar.zst
+            wget -q --tries=3 --timeout=30 "$IB_URL" -O $RUNNER_TEMP/imagebuilder.tar.zst
+            zstd -tq $RUNNER_TEMP/imagebuilder.tar.zst
+            echo "fresh=1" >> "$GITHUB_OUTPUT"
+          fi
+          cd "$RUNNER_TEMP"
+          tar --zstd -xf imagebuilder.tar.zst
+          IB_DIR=$(ls -d openwrt-imagebuilder-* | head -1)
+          echo "IB_DIR=$RUNNER_TEMP/$IB_DIR" >> $GITHUB_ENV
+          echo "Image Builder: $IB_DIR"
+
+      # Save right after downloading, not at the end of the job, so a later
+      # failure does not waste the download.
+      - name: Save Image Builder Cache
+        if: steps.ib_download.outputs.fresh == '1'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/imagebuilder.tar.zst
+          key: imagebuilder-${{ env.OPENWRT_VERSION }}-${{ env.TARGET_ARCH }}-${{ env.SUBTARGET_SHORT }}
+
+      - name: Setup Custom Files
+        env:
+          VERSION_INPUT: ${{ inputs.version }}
+          LANGUAGE_INPUT: ${{ inputs.language }}
+        run: |
+          cd "$IB_DIR"
+          mkdir -p custom-files
+          cp -r "${{ github.workspace }}/files/"* custom-files/
+
+          # Record the component architecture in /etc/freewrt_arch. The optional
+          # signed component channel (off by default) uses it to pick binaries
+          # for this device; guessing wrong means exec fails on the router.
+          # MIPS endianness matters: ramips (MT7621/MT7628) is little-endian
+          # (mipsle), ath79 (AR9xxx/QCA) and lantiq are big-endian (mips).
+          # Both families are 24Kc soft-float.
+          # Note x86: TARGET_ARCH is always "x86"; 64-bit-ness is the subtarget
+          # (targets/x86/64 vs targets/x86/legacy), so check SUBTARGET_SHORT.
+          if [ "$TARGET_ARCH" = "x86" ] && [ "$SUBTARGET_SHORT" = "64" ]; then
+              HY_ARCH="amd64"
+          else
+          case "$TARGET_ARCH" in
+              ramips|ar71xx)       HY_ARCH="mipsle-sf" ;;       # LE soft-float
+              ath79|lantiq)        HY_ARCH="mips-sf"   ;;       # BE soft-float
+              ipq40xx|ipq806x|kirkwood|mvebu|bcm27xx|bcm53xx|sunxi|at91) HY_ARCH="arm" ;;
+              x86)                 HY_ARCH="386"    ;;       # legacy/geode etc.
+              x86_64)              HY_ARCH="amd64"  ;;
+              armsr|rockchip|qualcommax|mediatek|mvebu_cortexa72) HY_ARCH="arm64" ;;
+              *)                   HY_ARCH="mipsle" ;;
+          esac
+          fi
+          mkdir -p custom-files/etc
+          echo "$HY_ARCH" > custom-files/etc/freewrt_arch
+          echo "freewrt_arch = $HY_ARCH"
+
+          # Map language code
+          FINAL_LANG="${LANGUAGE_INPUT:-en}"
+          case "$FINAL_LANG" in
+            zh-CN|zh_CN) FINAL_LANG="zh_Hans" ;;
+            zh-TW|zh_TW) FINAL_LANG="zh_Hant" ;;
+            pt-BR|pt_BR) FINAL_LANG="pt_BR" ;;
+          esac
+          echo "FINAL_LANG=${FINAL_LANG}" >> $GITHUB_ENV
+
+          VERSION="${VERSION_INPUT:-$(date -u +%Y%m%d)}"
+          echo "$VERSION" > custom-files/etc/freewrt_version
+          echo "$DEVICE_ID" > custom-files/etc/freewrt_model
+          echo "${FINAL_LANG}" > custom-files/etc/freewrt_language
+          # Commit SHA + subject + build timestamp, so a router in the field
+          # can be matched to the exact source tree it was built from.
+          GIT_SHA="${GITHUB_SHA:-unknown}"
+          GIT_SHORT=$(echo "$GIT_SHA" | cut -c1-8)
+          GIT_SUBJECT=$(git -C "$GITHUB_WORKSPACE" log -1 --pretty=%s 2>/dev/null || echo unknown)
+          GIT_DATE=$(git -C "$GITHUB_WORKSPACE" log -1 --pretty=%cI 2>/dev/null || echo unknown)
+          {
+              echo "commit=$GIT_SHA"
+              echo "short=$GIT_SHORT"
+              echo "subject=$GIT_SUBJECT"
+              echo "date=$GIT_DATE"
+              echo "built=$(date -u +%FT%TZ)"
+          } > custom-files/etc/freewrt_commit
+          echo "baked commit $GIT_SHORT - $GIT_SUBJECT"
+
+          chmod +x custom-files/etc/init.d/* 2>/dev/null || true
+          chmod +x custom-files/usr/sbin/* 2>/dev/null || true
+          chmod +x custom-files/etc/uci-defaults/* 2>/dev/null || true
+
+          # Map FINAL_LANG to our i18n file names
+          OUR_LANG="${LANGUAGE_INPUT:-en}"
+          case "$OUR_LANG" in
+            zh_Hans) OUR_LANG="zh-CN" ;;
+            zh_Hant) OUR_LANG="zh-TW" ;;
+          esac
+
+          # Remove unused VPN i18n files (keep only en + selected language)
+          VPN_I18N_DIR="custom-files/usr/lib/lua/luci/view/vpn/i18n"
+          if [ -d "$VPN_I18N_DIR" ]; then
+            for f in "$VPN_I18N_DIR"/*.lua; do
+              fname=$(basename "$f" .lua)
+              if [ "$fname" != "en" ] && [ "$fname" != "$OUR_LANG" ]; then
+                rm -f "$f"
+              fi
+            done
+            echo "=== Kept VPN i18n ==="
+            ls "$VPN_I18N_DIR"/
+          fi
+
+          echo "=== Custom files ==="
+          find custom-files -type f | head -30
+
+      - name: Bake in EasyTier
+        run: |
+          # Every supported device must run the full feature set, mesh
+          # included, so EasyTier is always baked into the image. The
+          # architecture comes from the Image Builder's own package arch
+          # (ARCH_PACKAGES); if EasyTier has no build for it, the build
+          # fails — such a device does not belong in devices.tsv.
+          cd "$IB_DIR"
+          PKGARCH=$(grep -m1 '^CONFIG_TARGET_ARCH_PACKAGES=' .config | cut -d'"' -f2)
+          echo "Image Builder package arch: $PKGARCH"
+          case "$PKGARCH" in
+            aarch64*)      ET_ARCH=aarch64 ;;
+            arm_cortex-a9*|arm_cortex-a7*|arm_cortex-a5*|arm_cortex-a15*|arm_arm1176*|arm_xscale*) ET_ARCH=armv7hf ;;
+            arm_*)         ET_ARCH=armv7hf ;;
+            mipsel_*)      ET_ARCH=mipsel ;;
+            mips_*)        ET_ARCH=mips ;;
+            x86_64)        ET_ARCH=x86_64 ;;
+            riscv64*)      ET_ARCH=riscv64 ;;
+            loongarch64*)  ET_ARCH=loongarch64 ;;
+            *) echo "ERROR: no EasyTier build for $PKGARCH; this device cannot run the full feature set"; exit 1 ;;
+          esac
+          # Pinned SHA-256 for EasyTier 2.6.4 where we have verified them.
+          case "$ET_ARCH" in
+            aarch64)  ET_ZIP_SHA=f533ec25a7ea714e09f645615012200278058525795cc3bb690ff011aec1a70f
+                      ET_CORE_SHA=7bd504e87cad52edacb9ea84ece7397d0afb911101de623a3dfc4a4dbd9e6bb6
+                      ET_CLI_SHA=11cd0c957e41057a49e2580ce6490d7bef8bde0a04602e5bd80a4b17cb30b984 ;;
+            armv7hf)  ET_ZIP_SHA=af0186ce95ffbe90b0e9dc8df0e9a01563f59e94ea52212651950c34dc35ac37
+                      ET_CORE_SHA=085e99ed005b3b7126b734e4ee32e2bdd05831305c0c95f93875be56e88c64fa
+                      ET_CLI_SHA=8a11a9d43978559a97e26bab8f1ffd25e8c679f14acbd17def7493d69fb27742 ;;
+            mips)     ET_ZIP_SHA=3b4d084aa922a4b23f5d0167b9bb4966c1593f5184061f7ff075132a2207a260
+                      ET_CORE_SHA=6f54cddf4a5e680bdbab3c343d479b2cd73eaa83cc8583e6046c157a152ac465
+                      ET_CLI_SHA=bca3d343addc584a79891ca1e20dd99bf2acd4acc2c3998ecc9ee8e518c596fd ;;
+            *)        echo "NOTE: no pinned SHA-256 for $ET_ARCH yet"; ET_ZIP_SHA=""; ET_CORE_SHA=""; ET_CLI_SHA="" ;;
+          esac
+          F="$IB_DIR/custom-files"
+          mkdir -p "$F/etc" "$F/usr/bin"
+          echo capable > "$F/etc/freewrt_class"
+          curl -fsSL -o $RUNNER_TEMP/et.zip "https://github.com/EasyTier/EasyTier/releases/download/v2.6.4/easytier-linux-$ET_ARCH-v2.6.4.zip"
+          [ -n "$ET_ZIP_SHA" ] && echo "$ET_ZIP_SHA  $RUNNER_TEMP/et.zip" | sha256sum -c
+          unzip -q -o $RUNNER_TEMP/et.zip -d $RUNNER_TEMP/et
+          [ -n "$ET_CORE_SHA" ] && echo "$ET_CORE_SHA  $RUNNER_TEMP/et/easytier-linux-$ET_ARCH/easytier-core" | sha256sum -c
+          install -Dm755 "$RUNNER_TEMP/et/easytier-linux-$ET_ARCH/easytier-core" "$F/usr/bin/easytier-core"
+          # easytier-cli by tier: the firmware itself never calls it, and it is
+          # a 2.69 MB UPX binary squashfs cannot compress — small-tier (16 MB
+          # flash) images leave it out to fit. Full-tier images include it so
+          # the peer table can be read on the router when diagnosing mesh.
+          if [ "${SIZE_TIER:-small}" = full ]; then
+            [ -n "$ET_CLI_SHA" ] && echo "$ET_CLI_SHA  $RUNNER_TEMP/et/easytier-linux-$ET_ARCH/easytier-cli" | sha256sum -c
+            install -Dm755 "$RUNNER_TEMP/et/easytier-linux-$ET_ARCH/easytier-cli" "$F/usr/bin/easytier-cli"
+            echo "Baked in EasyTier core + cli ($ET_ARCH, full tier)"
+          else
+            echo "Baked in EasyTier core ($ET_ARCH); cli omitted (small tier)"
+          fi
+
+      - name: Add Language Packages
+        run: |
+          LANG_CODE="${FINAL_LANG:-en}"
+          LANG_PACKAGES=""
+
+          # Map LuCI lang codes to Image Builder package names
+          case "$LANG_CODE" in
+            zh_Hans) LANG_CODE="zh-cn" ;;
+            zh_Hant) LANG_CODE="zh-tw" ;;
+            pt_BR)   LANG_CODE="pt-br" ;;
+          esac
+
+          if [ "$LANG_CODE" != "en" ]; then
+            LANG_PACKAGES="luci-i18n-base-${LANG_CODE}"
+            # Only add app language packs that exist in Image Builder
+            for pkg in firewall package-manager; do
+              if ls "$IB_DIR"/packages/*/luci-i18n-${pkg}-${LANG_CODE}_* >/dev/null 2>&1; then
+                LANG_PACKAGES="$LANG_PACKAGES luci-i18n-${pkg}-${LANG_CODE}"
+              else
+                echo "Skipping luci-i18n-${pkg}-${LANG_CODE} (not available)"
+              fi
+            done
+            echo "Adding language packages: $LANG_PACKAGES"
+          fi
+
+          echo "LANG_PACKAGES=$LANG_PACKAGES" >> $GITHUB_ENV
+
+      - name: Build Firmware
+        id: build
+        run: |
+          cd "$IB_DIR"
+
+          # ethtool-full: required by /etc/hotplug.d/net/10-freewrt-lan-fix to
+          # break the mt7530 PHY master-master autoneg flap loop on lan1-4.
+          #
+          # px5g-mbedtls: generates the self-signed cert uhttpd needs for its
+          # HTTPS listener. Without it, uhttpd silently ignores listen_https
+          # (no cert, no listener) and port 443 answers with a TCP RST, which
+          # browsers with HTTPS-First Mode show as ERR_CONNECTION_REFUSED on
+          # the LuCI address. Costs ~12 KB; libmbedtls is already pulled in
+          # by wpad-basic-mbedtls.
+          #
+          # usign: verifies signatures for the optional component channel
+          # (~10 KB, in the base feed for every arch).
+          #
+          # openssh-sftp-server: dropbear ships no sftp-server, and modern scp
+          # defaults to the SFTP protocol, so scp to the router fails without
+          # it (~54 KB).
+          ALL_PACKAGES="${IB_PACKAGES} ${LANG_PACKAGES} ethtool-full px5g-mbedtls usign openssh-sftp-server"
+          echo "=== Building image ==="
+          echo "Profile: $IB_PROFILE"
+          echo "Packages: $ALL_PACKAGES"
+
+          make image \
+            PROFILE="$IB_PROFILE" \
+            PACKAGES="$ALL_PACKAGES" \
+            FILES=custom-files/ \
+            2>&1 | tee build.log
+
+          BUILD_EXIT=${PIPESTATUS[0]}
+          # The Image Builder only warns when an image exceeds the firmware
+          # partition and still produces a .bin with exit code 0. Such an
+          # image cannot be flashed and must never be published as success.
+          #
+          # The full tier is chosen by flash size, but partition layouts and
+          # kernel sizes vary per device and cannot all be tested. So a full
+          # image that overflows retries once with the small package list.
+          if grep -q 'is too big' build.log && [ "${SIZE_TIER}" = full ]; then
+            echo "WARNING: full-tier image exceeds this device's firmware partition; rebuilding as small:"
+            grep 'is too big' build.log | sort -u
+            rm -rf bin
+            echo "Packages (small): $IB_PACKAGES_SMALL ${LANG_PACKAGES} ethtool-full px5g-mbedtls usign openssh-sftp-server"
+            make image \
+              PROFILE="$IB_PROFILE" \
+              PACKAGES="${IB_PACKAGES_SMALL} ${LANG_PACKAGES} ethtool-full px5g-mbedtls usign openssh-sftp-server" \
+              FILES=custom-files/ \
+              2>&1 | tee build.log
+            BUILD_EXIT=${PIPESTATUS[0]}
+            echo "SIZE_TIER=small" >> $GITHUB_ENV
+            echo "SIZE_TIER_DOWNGRADED=1" >> $GITHUB_ENV
+          fi
+          if grep -q 'is too big' build.log; then
+            echo "ERROR: image exceeds this device's firmware partition:"
+            grep 'is too big' build.log | sort -u
+            echo "This device's flash is too small for the full feature set (the bar is >= 25 MB); remove it from devices.tsv."
+            exit 1
+          fi
+          if [ "$BUILD_EXIT" -ne 0 ]; then
+            echo "ERROR: Image Builder failed with exit code $BUILD_EXIT"
+            tail -30 build.log
+            exit 1
+          fi
+
+      - name: Collect Artifacts
+        run: |
+          mkdir -p ${{ github.workspace }}/firmware
+          echo "=== All files in IB bin ==="
+          find "$IB_DIR/bin" -type f 2>/dev/null | head -20
+          find "$IB_DIR/bin" -type f \( -name "*-sysupgrade.bin" -o -name "*-factory.bin" -o -name "*-factory.img" -o -name "*-initramfs.bin" -o -name "*.img.gz" \) -exec cp {} ${{ github.workspace }}/firmware/ \;
+          echo "=== Firmware files ==="
+          ls -lh ${{ github.workspace }}/firmware/
+          # An empty firmware/ directory means the build produced nothing
+          # flashable; fail loudly instead of uploading an empty artefact.
+          ls ${{ github.workspace }}/firmware/* >/dev/null
+
+      - name: Upload Artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: freewrt-${{ env.DEVICE_ID }}-firmware
+          path: firmware/
+          retention-days: 7
+
+      - name: Upload to Draft Release
+        if: inputs.release == true
+        uses: softprops/action-gh-release@v3
+        with:
+          files: |
+            firmware/*
+          draft: true
+          name: freewrt (OpenWrt ${{ env.OPENWRT_VERSION }}) - ${{ env.DEVICE_ID }}
+          body: |
+            Firmware for ${{ env.DEVICE_ID }}, built from ${{ github.sha }}.
+            OpenWrt version: ${{ env.OPENWRT_VERSION }}
+            Size tier: ${{ env.SIZE_TIER }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

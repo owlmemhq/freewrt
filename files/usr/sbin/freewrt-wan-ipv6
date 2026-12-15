@@ -1,0 +1,450 @@
+#!/bin/sh
+# shellcheck disable=SC3043  # busybox ash supports local
+#
+# freewrt-wan-ipv6: IPv6 on the WAN port, IPv4-only on the LAN.
+#
+# When the server is dual-stack (its name has AAAA), the router itself
+# takes IPv6 from the ISP to reach the server, a second path when IPv4
+# quality is poor. The LAN still gets no IPv6 at all; everything there
+# goes through the tunnel.
+#
+#   freewrt-wan-ipv6 apply    converge to on/off per the switch
+#                             (uci freewrt.vpn.wan_ipv6, default on);
+#                             idempotent. Run once per boot from
+#                             /etc/init.d/freewrt-vpn boot() (the update
+#                             channel replaces scripts, uci-defaults do
+#                             not re-run, so installed devices migrate
+#                             through here)
+#   freewrt-wan-ipv6 config   write config only (uci, sysctl.d), no
+#                             reload; used by first-boot defaults
+#   freewrt-wan-ipv6 on|off   force one state (debugging; the switch is
+#                             unchanged and wins at next boot)
+#   freewrt-wan-ipv6 enabled  exit 0 when the switch is on (used by
+#                             freewrt-vpn config generation and the mesh)
+#   freewrt-wan-ipv6 tick     called every daemon tick: only acts if
+#                             apply ran "on" this boot; repairs runtime
+#                             state only (LAN disable_ipv6, egress
+#                             allowlist table), writes no uci and reloads
+#                             nothing. One exception: PPP dial-up with a
+#                             dynamic wan_6 interface (see "wan_6 loop"
+#                             below) gets wan.ipv6=1 and one reload
+#   freewrt-wan-ipv6 status   print current state
+#   freewrt-wan-ipv6 nft      print the egress allowlist table (tests)
+#
+# "On" means:
+#   1. No more system-wide v6 disable: remove
+#      /etc/sysctl.d/99-disable-ipv6.conf; at runtime default/lo and the
+#      WAN device get disable_ipv6=0, the LAN (br-lan and its ports) =1.
+#   2. network.wan6: dhcpv6 following wan (@wan), reqprefix=no (no
+#      prefix: the LAN gets no v6), reqaddress=try, peerdns=0 (ISP v6
+#      DNS stays out of resolv.conf.auto/dnsmasq; DNS behaviour is the
+#      same in both states).
+#   3. No v6 on the LAN: lan.ipv6=0, lan.delegate=0, br-lan device
+#      ipv6=0, no ula_prefix, dhcp.lan ra/dhcpv6/ndp=disabled.
+#   4. dnsmasq keeps filter_aaaa=1: the LAN never sees AAAA, and the
+#      router's own name-based connections also resolve to A only, so
+#      everything connecting by name stays on v4. Only two things use
+#      v6, both with literal addresses, never via dnsmasq: OpenVPN
+#      (freewrt-vpn asks the WAN DNS for AAAA directly) and the mesh
+#      (when a peer carries a [v6] literal).
+#   5. Firewall: wan6 joins the wan zone (inbound still REJECTed by the
+#      zone); fw4 rule freewrt_v6_fwd rejects all v6 forwarding; plus a
+#      separate table inet freewrt_wan_v6:
+#        output: v6 egress only for ICMPv6, DHCPv6 client, server high
+#                ports 50000-65499, mesh 21480 replies, STUN 3478;
+#                everything else reject (fails fast, programs retry on
+#                v4 instead of hanging). Even if dnsmasq ever handed
+#                out AAAA, web/API ports could not leave over v6.
+#        forward: all v6 reject (backstop if the fw4 config is edited).
+#      This table replaces the mesh's earlier v6 table, whose allowlist
+#      was a subset of this one.
+#
+# "Off" restores the old state: 99-disable-ipv6.conf back and applied
+# (system-wide v6 off), the wan6 created here removed, rules and table
+# removed, PPP wan.ipv6 back to default. If the mesh is running, its
+# own "WAN v6 for mesh only" setup is re-applied.
+#
+# Applying without dropping the network:
+#   - wan6 add/remove/change: commit, then `ubus call network reload`
+#     (netifd only touches changed interfaces; wan/lan stay up).
+#   - br-lan device ipv6=0 and PPP wan.ipv6: commit only AFTER the
+#     reload, with no second reload, so they take effect next boot.
+#     Reloading either rebuilds br-lan (LAN down for seconds) or
+#     redials PPPoE; runtime sysctls cover this boot.
+#   - firewall reload only if firewall config changed; dnsmasq reload
+#     only if dhcp config changed. From the second run on, nothing
+#     changes and nothing reloads.
+#
+# The wan_6 loop (measured on a PPPoE line): after boot, switching the
+# uplink to PPPoE in the UI writes wan.ipv6=auto; netifd then starts a
+# dynamic wan_6 (dhcpv6) interface that fights this script's wan6 for
+# the same pppoe-wan, cycling setup/error/down several times a second
+# and burning ~30% CPU in dhcpv6.sh. apply only runs at boot and the
+# PPP wan.ipv6 fix is next-boot, so tick watches for "PPP dial-up +
+# wan_6 exists", writes wan.ipv6=1 and reloads the network once
+# (one PPPoE redial), at most once per boot.
+
+set -u
+
+TAG=freewrt-wan-ipv6
+SYSCTL_DIR="${FREEWRT_WAN6_SYSCTL_DIR:-/etc/sysctl.d}"
+PROC="${FREEWRT_WAN6_PROC:-/proc/sys/net/ipv6/conf}"
+NETDIR="${FREEWRT_WAN6_NETDIR:-/sys/class/net}"
+MARK="${FREEWRT_WAN6_MARK:-/var/run/freewrt-wan-ipv6.on}"
+PPPFIX="${MARK%.on}.pppfix"   # already reloaded for the wan_6 loop this boot (/var/run clears on reboot)
+RMESH="${FREEWRT_RMESH_BIN:-/usr/sbin/freewrt-rmesh}"
+OLD_CONF="$SYSCTL_DIR/99-disable-ipv6.conf"
+TABLE=freewrt_wan_v6
+
+log() { logger -t "$TAG" "$*"; }
+
+enabled() { [ "$(uci -q get freewrt.vpn.wan_ipv6)" != 0 ]; }
+
+# -- uci: write only on change, remember which config changed --------
+CH_NET=0; CH_FW=0; CH_DHCP=0
+NEXT_OPS=""   # next-boot network changes: set/commit after network reload (see commit_and_reload)
+mark() {
+    case "$1" in
+        network) CH_NET=1 ;;
+        firewall) CH_FW=1 ;;
+        dhcp) CH_DHCP=1 ;;
+    esac
+}
+uset() {  # $1=network|firewall|dhcp|next $2=key $3=value
+    [ "$(uci -q get "$2")" = "$3" ] && return 0
+    if [ "$1" = next ]; then NEXT_OPS="$NEXT_OPS
+set $2=$3"; return 0; fi
+    uci -q set "$2=$3"
+    mark "$1"
+}
+udel() {  # $1=as above $2=key
+    uci -q get "$2" >/dev/null 2>&1 || return 0
+    if [ "$1" = next ]; then NEXT_OPS="$NEXT_OPS
+delete $2"; return 0; fi
+    uci -q delete "$2"
+    mark "$1"
+}
+
+# The fw4 wan zone section name varies by firmware (usually anonymous);
+# find it by name. Same test as the mesh's add_wan6_to_fw_zone.
+fw_wan_zone_add_wan6() {
+    local i=0 name
+    while [ "$i" -lt 32 ] && name=$(uci -q get "firewall.@zone[$i].name"); do
+        if [ "$name" = wan ]; then
+            case " $(uci -q get "firewall.@zone[$i].network") " in
+                *" wan6 "*) ;;
+                *) uci -q add_list "firewall.@zone[$i].network=wan6"; mark firewall ;;
+            esac
+            return 0
+        fi
+        i=$((i + 1))
+    done
+    return 1
+}
+
+# The br-lan device section (DSA-era config). Without one (legacy
+# swconfig config, bridge built from the interface section) lan.ipv6=0
+# is its device option. Only stages; the caller decides when to commit.
+brlan_device_no_v6() {
+    local i=0 name
+    while [ "$i" -lt 32 ] && name=$(uci -q get "network.@device[$i].name"); do
+        [ "$name" = br-lan ] && { uset next "network.@device[$i].ipv6" 0; return 0; }
+        i=$((i + 1))
+    done
+    return 0
+}
+
+is_ppp_wan() {
+    case "$(uci -q get network.wan.proto)" in pppoe|pppoa) return 0 ;; esac
+    return 1
+}
+
+# -- runtime devices ---------------------------------------------------
+iface_devs() {  # $1=logical interface; prints its l3_device and device
+    ubus call "network.interface.$1" status 2>/dev/null \
+        | jsonfilter -e '@.l3_device' -e '@.device' 2>/dev/null
+}
+lan_devs() {
+    local d
+    { echo br-lan; iface_devs lan; } | sort -u | while read -r d; do
+        [ -n "$d" ] || continue
+        echo "$d"
+        # Bridge member ports carry no L3, but with v6 on each brings up
+        # link-local and sends DAD/MLD; turn them off too
+        [ -d "$NETDIR/$d/brif" ] && ls "$NETDIR/$d/brif" 2>/dev/null
+    done | sort -u
+}
+wan_devs() {
+    local lans d
+    lans=" $(lan_devs | tr '\n' ' ') "
+    { iface_devs wan; iface_devs wan6; ip route show default 2>/dev/null | awk '{print $5; exit}'; } \
+        | sort -u | while read -r d; do
+            [ -n "$d" ] || continue
+            case "$d" in tun*|et-mesh|lo) continue ;; esac
+            case "$lans" in *" $d "*) continue ;; esac   # WAN and LAN share a device (rare bridge): LAN wins
+            echo "$d"
+        done
+}
+wset() {  # $1=device (or all/default/lo) $2=0|1; write only on change
+    local f="$PROC/$1/disable_ipv6"
+    [ -f "$f" ] || return 0
+    [ "$(cat "$f" 2>/dev/null)" = "$2" ] || echo "$2" > "$f" 2>/dev/null
+}
+sysctl_on() {
+    local d
+    wset default 0
+    wset lo 0
+    for d in $(lan_devs); do wset "$d" 1; done
+    for d in $(wan_devs); do wset "$d" 0; done
+}
+
+OLD_CONF_TEXT='net.ipv6.conf.all.disable_ipv6=1
+net.ipv6.conf.default.disable_ipv6=1
+net.ipv6.conf.lo.disable_ipv6=1'
+sysctl_off() {
+    if [ "$(cat "$OLD_CONF" 2>/dev/null)" != "$OLD_CONF_TEXT" ]; then
+        printf '%s\n' "$OLD_CONF_TEXT" > "$OLD_CONF"
+        log "写回 $OLD_CONF（整机禁用 IPv6）"
+    fi
+    wset all 1
+    wset default 1
+    wset lo 1
+}
+
+# -- nft: v6 egress allowlist + no v6 forwarding -----------------------
+# Note: nft requires a newline or semicolon before } (a missing one once
+# made a whole table fail to load).
+nft_text() {
+    cat <<'EOF'
+table inet freewrt_wan_v6
+delete table inet freewrt_wan_v6
+table inet freewrt_wan_v6 {
+	chain output {
+		type filter hook output priority filter; policy accept;
+		meta nfproto ipv4 accept
+		oifname "lo" accept
+		ct state established,related accept
+		meta l4proto ipv6-icmp accept
+		udp sport 546 udp dport 547 accept
+		meta l4proto { tcp, udp } th dport 50000-65499 accept
+		meta l4proto { tcp, udp } th sport 21480 accept
+		udp dport 3478 accept
+		counter reject
+	}
+	chain forward {
+		type filter hook forward priority filter; policy accept;
+		meta nfproto ipv6 counter reject
+	}
+}
+EOF
+}
+nft_load() { nft_text | nft -f - 2>/dev/null; }
+nft_has() { nft list table inet "$TABLE" >/dev/null 2>&1; }
+nft_del() { nft delete table inet "$TABLE" 2>/dev/null; return 0; }
+rmesh_v6_del() { nft delete table inet freewrt_rmesh_v6 2>/dev/null; return 0; }
+rmesh_active() { nft list table inet freewrt_rmesh_hop >/dev/null 2>&1; }
+
+net_reload() { ubus call network reload >/dev/null 2>&1; }
+fw_reload() { /etc/init.d/firewall reload >/dev/null 2>&1; }
+dns_reload() { /etc/init.d/dnsmasq reload >/dev/null 2>&1; }
+wan6_down() { ifdown wan6 >/dev/null 2>&1; }
+# Measured on a test router: wan6 had been ifdown'ed by hand
+# (autostart=false, log "Interface 'wan6' is disabled"); after config
+# changes this script only did a network reload, which does not bring
+# back an ifdown'ed interface, so the WAN lost even its SLAAC v6 and
+# OpenVPN could not generate udp6. Only ifup when down AND
+# autostart=false: down with autostart=true means waiting on upstream
+# (which may simply have no v6); do not keep pulling it up.
+wan6_ensure_up() {
+    local st up auto
+    st=$(ubus call network.interface.wan6 status 2>/dev/null) || return 0
+    up=$(printf '%s' "$st" | jsonfilter -e '@.up' 2>/dev/null)
+    auto=$(printf '%s' "$st" | jsonfilter -e '@.autostart' 2>/dev/null)
+    [ "$up" = true ] && return 0
+    [ "$auto" = false ] || return 0
+    ifup wan6 >/dev/null 2>&1 && log "wan6 被 ifdown 过（autostart=false），已 ifup"
+    return 0
+}
+
+wan_6_present() { ubus call network.interface.wan_6 status >/dev/null 2>&1; }
+# See "The wan_6 loop" in the header
+ppp_wan_6_fix() {
+    is_ppp_wan || return 0
+    wan_6_present || return 0
+    [ -e "$PPPFIX" ] && return 0
+    : > "$PPPFIX"
+    if [ "$(uci -q get network.wan.ipv6)" != 1 ]; then
+        uci -q set network.wan.ipv6=1
+        uci -q commit network
+    fi
+    net_reload
+    log "PPP 拨号却有动态接口 wan_6（与 wan6 抢 pppoe-wan 死循环）：wan.ipv6=1 并 reload，PPPoE 重拨一次"
+    return 0
+}
+
+apply_next_ops() {
+    local op
+    printf '%s\n' "$NEXT_OPS" | while read -r op; do
+        case "$op" in
+            "set "*) uci -q set "${op#set }" ;;
+            "delete "*) uci -q delete "${op#delete }" ;;
+        esac
+    done
+    NEXT_OPS=""
+}
+
+commit_and_reload() {
+    [ "$CH_NET" = 1 ] && { uci -q commit network; net_reload; log "network: wan6 已更新并 reload"; }
+    # Write the next-boot items only after reload: writing them first
+    # would apply them in this reload (br-lan rebuild / PPPoE redial)
+    if [ -n "$NEXT_OPS" ]; then
+        apply_next_ops
+        uci -q commit network
+        log "network: br-lan/PPP 的 v6 选项已写入，下次开机生效"
+    fi
+    [ "$CH_FW" = 1 ] && { uci -q commit firewall; fw_reload; log "firewall: 已更新并 reload"; }
+    [ "$CH_DHCP" = 1 ] && { uci -q commit dhcp; dns_reload; log "dhcp: 已更新并 reload dnsmasq"; }
+    return 0
+}
+
+# The config half of "on" (uci + sysctl.d files), no runtime changes.
+# Shared by cmd_on and cmd_config.
+on_config() {
+    # 1. No more system-wide v6 disable
+    [ -e "$OLD_CONF" ] && rm -f "$OLD_CONF" && log "删掉 $OLD_CONF（不再整机禁用 IPv6）"
+    # 2. wan6
+    uset network network.wan6 interface
+    uset network network.wan6.proto dhcpv6
+    uset network network.wan6.device @wan
+    uset network network.wan6.reqprefix no
+    uset network network.wan6.reqaddress try
+    uset network network.wan6.peerdns 0
+    uset network network.wan6.freewrt_managed 1
+    # 3. No v6 on the LAN
+    uset network network.lan.ipv6 0
+    uset network network.lan.delegate 0
+    udel network network.globals.ula_prefix
+    brlan_device_no_v6
+    # PPP dial-up: ipv6 defaults to auto, which starts its own dynamic
+    # wan_6 and inherits wan peerdns=1 (ISP v6 DNS into
+    # resolv.conf.auto). Set 1: the link still negotiates IPv6, but
+    # DHCPv6 is done only by wan6 above.
+    is_ppp_wan && uset next network.wan.ipv6 1
+    uset dhcp dhcp.lan.ra disabled
+    uset dhcp dhcp.lan.dhcpv6 disabled
+    uset dhcp dhcp.lan.ndp disabled
+    # 4. LAN gets no AAAA; the router's own name-based connections
+    #    therefore stay on v4 too (see header)
+    uset dhcp "dhcp.@dnsmasq[0].filter_aaaa" 1
+    # 5. Firewall
+    fw_wan_zone_add_wan6
+    uset firewall firewall.freewrt_v6_fwd rule
+    uset firewall firewall.freewrt_v6_fwd.name Block-IPv6-Forward
+    uset firewall firewall.freewrt_v6_fwd.src '*'
+    uset firewall firewall.freewrt_v6_fwd.dest '*'
+    uset firewall firewall.freewrt_v6_fwd.family ipv6
+    uset firewall firewall.freewrt_v6_fwd.proto all
+    uset firewall firewall.freewrt_v6_fwd.target REJECT
+    return 0
+}
+
+cmd_on() {
+    on_config
+    # Block first, then open: install the egress allowlist and the
+    # forwarding ban before enabling v6 on the devices
+    nft_load || log "出站白名单表 $TABLE 加载失败"
+    rmesh_v6_del
+    sysctl_on
+    commit_and_reload
+    wan6_ensure_up
+    # The WAN device may have been rebuilt by netifd before wan6 came
+    # up (PPPoE redial); apply runtime settings once more
+    sysctl_on
+    mkdir -p "${MARK%/*}" 2>/dev/null; date +%s > "$MARK"
+    log "WAN IPv6 开（局域网仍只有 IPv4）"
+}
+
+cmd_off() {
+    rm -f "$MARK"
+    sysctl_off
+    if [ "$(uci -q get network.wan6.freewrt_managed)" = 1 ]; then
+        wan6_down
+        udel network network.wan6
+    fi
+    is_ppp_wan && [ "$(uci -q get network.wan.ipv6)" = 1 ] && udel next network.wan.ipv6
+    udel firewall firewall.freewrt_v6_fwd
+    uset dhcp "dhcp.@dnsmasq[0].filter_aaaa" 1
+    nft_del
+    commit_and_reload
+    # Mesh running: restore its own "WAN v6 for mesh only" setup (the
+    # state from before this feature)
+    if rmesh_active && [ -x "$RMESH" ]; then
+        "$RMESH" v6 on >/dev/null 2>&1
+    fi
+    log "WAN IPv6 关（整机禁用 IPv6，回到旧状态）"
+}
+
+# For uci-defaults (first boot after flashing, network not up yet):
+# write config only; no reload, no runtime sysctl or nft changes. The
+# runtime half is applied later in the same boot by freewrt-vpn boot()
+# calling apply (config already matches then, so nothing reloads).
+cmd_config() {
+    if enabled; then
+        on_config
+        apply_next_ops
+    elif [ "$(cat "$OLD_CONF" 2>/dev/null)" != "$OLD_CONF_TEXT" ]; then
+        printf '%s\n' "$OLD_CONF_TEXT" > "$OLD_CONF"
+    fi
+    uci -q commit network
+    uci -q commit firewall
+    uci -q commit dhcp
+    return 0
+}
+
+cmd_apply() {
+    if enabled; then cmd_on; else cmd_off; fi
+}
+
+cmd_tick() {
+    local now last
+    enabled || return 0
+    [ -e "$MARK" ] || return 0   # apply never ran "on" this boot (script just updated): wait for next boot
+    # The daemon ticks every 10 s; once a minute here is enough (LuCI
+    # network applies rebuilding br-lan, someone else flushing tables)
+    now=$(date +%s); last=$(cat "$MARK" 2>/dev/null)
+    [ $((now - ${last:-0})) -ge 60 ] || return 0
+    echo "$now" > "$MARK"
+    sysctl_on
+    nft_has || { nft_load && log "出站白名单表 $TABLE 不在，已补上"; }
+    wan6_ensure_up
+    ppp_wan_6_fix
+    return 0
+}
+
+cmd_status() {
+    local d
+    echo "switch: $(enabled && echo on || echo off)（uci freewrt.vpn.wan_ipv6，缺省开）"
+    echo "applied this boot: $([ -e "$MARK" ] && echo yes || echo no)"
+    echo "old sysctl conf: $([ -e "$OLD_CONF" ] && echo present || echo absent)"
+    for d in all default lo $(lan_devs) $(wan_devs); do
+        echo "disable_ipv6 $d=$(cat "$PROC/$d/disable_ipv6" 2>/dev/null || echo '?')"
+    done
+    echo "table $TABLE: $(nft_has && echo loaded || echo absent)"
+    echo "dynamic wan_6: $(wan_6_present && echo present || echo absent)"
+    echo "v6 default route: $(ip -6 route show default 2>/dev/null | head -1)"
+    ip -6 addr show scope global 2>/dev/null | awk '/inet6/ {print "global addr: " $2}'
+}
+
+[ "${FREEWRT_WAN6_MOCK:-0}" = 1 ] && return 0 2>/dev/null
+
+case "${1:-}" in
+    apply) cmd_apply ;;
+    config) cmd_config ;;
+    on) cmd_on ;;
+    off) cmd_off ;;
+    enabled) enabled ;;
+    tick) cmd_tick ;;
+    status) cmd_status ;;
+    nft) nft_text ;;
+    *) echo "usage: $0 apply|config|on|off|enabled|tick|status|nft" >&2; exit 2 ;;
+esac

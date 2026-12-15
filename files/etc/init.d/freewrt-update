@@ -1,0 +1,37 @@
+#!/bin/sh /etc/rc.common
+
+START=95
+STOP=10
+
+USE_PROCD=1
+PROG=/usr/sbin/check-update
+# URL is read from UCI in check-update script, this var is unused but kept for reference
+
+# This resident daemon was merged into freewrt-daemon. Callers still invoke start here — LuCI login
+# (not on the component channel, so installed machines cannot be changed), freewrt-vpn boot(), manual debugging —
+# and procd starts disabled services anyway. So start only makes sure freewrt-daemon is running and declares no instance of its own (procd then drops any stale old instance).
+ensure_freewrt_daemon() {
+    local d="${FREEWRT_DAEMON_INIT:-/etc/init.d/freewrt-daemon}"
+    [ -x "$d" ] || return 1
+    "$d" enabled >/dev/null 2>&1 || "$d" enable >/dev/null 2>&1
+    "$d" running >/dev/null 2>&1 || "$d" start >/dev/null 2>&1
+    return 0
+}
+
+start_service() {
+    ensure_freewrt_daemon && return 0   # freewrt-daemon missing (should not happen; both ship in one package) — fall through to the old path below
+    procd_open_instance
+    procd_set_param command "$PROG" -f
+    procd_set_param respawn
+    procd_close_instance
+}
+
+boot() {
+    sleep 30
+    start_service
+}
+
+restart_service() {
+    stop
+    start
+}

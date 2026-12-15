@@ -1,0 +1,238 @@
+#!/bin/sh
+# Main tunnel egress modes. This is not a new feature set: it swaps OpenVPN for the mesh and reuses the
+# existing split-routing logic unchanged — no new mechanisms:
+#   ovpn (default): LAN traffic meant for the tunnel goes via tun0 (OpenVPN) as before; main table 0.0.0.0/1 + 128.0.0.0/1 dev tun0.
+#   mesh: the same two main-table fallback routes point at et-mesh instead, and EasyTier hands traffic to the first
+#         reachable exit node in --exit-nodes order (used when the fastest exit is a home connection, or as fallback when OpenVPN is down; freewrt-exitsel decides).
+#
+# Rewritten after a design correction: the original version used a separate table 101 plus an `iif br-lan` policy rule,
+# handling only LAN-originated packets. Domestic/international split routing (freewrt-vpn-routing's mark 0x200 into the split-routing table)
+# never reached that path — in mesh-as-main mode OpenVPN never starts, nobody calls freewrt-vpn-routing enable,
+# the split-routing table stays empty, and all traffic (domestic sites included) left via the mesh. The fix is to copy the OpenVPN
+# path's own recipe: the route-up sequence in /etc/init.d/freewrt-vpn (see freewrt-ovpn-route-up) does exactly two things:
+# (1) point the two main-table fallback routes (0.0.0.0/1, 128.0.0.0/1) at the tunnel interface; (2) call
+# freewrt-vpn-routing enable "$country" "$split_mode". freewrt-vpn-routing does not care who the tunnel is
+# (get_wan_gateway/get_wan_device find the real WAN default route by excluding the tun0 line, interface-name independent),
+# so with et-mesh it is reused as-is, not one line changed. That is all this script does, with tun0 swapped for et-mesh.
+# Private ranges need no explicit throw like table 101 had: the main table already holds more specific connected routes
+# for LAN/WAN ranges, which naturally beat the /1 fallbacks — exactly as in the tun0 case, which never had a throw.
+#   Usage: freewrt-egress mesh|ovpn|apply-fw|status
+# apply-fw is called by /etc/freewrt/firewall-include.sh after every fw4 reload: it adds the firewall rules only in mesh mode.
+RUN="${FREEWRT_EGRESS_RUN:-/var/run/freewrt-rmesh}"
+NETDIR="${FREEWRT_EGRESS_NETDIR:-/sys/class/net}"
+MODE_FILE="$RUN/exit-mode"
+TAG=freewrt-mesh-egress
+
+mode() { cat "$MODE_FILE" 2>/dev/null || echo ovpn; }
+
+# The same logic as effective_region() in /etc/init.d/freewrt-vpn (prefer the region file freewrt-exitsel
+# writes, else fall back to uci freewrt.vpn.region) — copied rather than sourcing the whole init script,
+# which would drag in its start-up logic at the end of the file. Copying these lines is safer.
+effective_region() {
+    if [ -s "$RUN/region" ]; then cat "$RUN/region"
+    else uci -q get freewrt.vpn.region
+    fi
+}
+
+# Mirrors the freewrt-vpn-routing enable call after freewrt-ovpn-route-up connects: outbound split uses the
+# router's own located country (freewrt-country-ips get-country, falling back to uci vpn.country); inbound
+# split uses effective_region(). Independent of whether the tunnel is tun0 or et-mesh; reused unchanged.
+ROUTING="${FREEWRT_ROUTING_BIN:-/usr/sbin/freewrt-vpn-routing}"
+# "Split off" (split_tunnel=0) must stay off: this path runs on fallback-route self-healing and on egress switches,
+# and unconditional enable here used to reinstall split routing two minutes after it was turned off in LuCI.
+# When off, disable instead (withdraw split rules only; the main-table /1 pair stays = everything via mesh) — same test as freewrt-vpn-routing reload.
+drive_split_tunnel() {
+    local split_mode country
+    if [ "$(uci -q get freewrt.vpn.split_tunnel || echo 1)" = 0 ]; then
+        "$ROUTING" disable
+        return
+    fi
+    split_mode=$(uci -q get freewrt.vpn.split_mode || echo forward)
+    if [ "$split_mode" = reverse ]; then
+        country=$(effective_region)
+        if [ -n "$country" ]; then
+            "$ROUTING" enable "$country" reverse
+        else
+            # Without a region code we cannot know which country's traffic belongs in the tunnel: leave the rules untouched —
+            # neither enable with an empty country nor disable and withdraw existing rules.
+            logger -t freewrt-egress "反向分流缺地区代码（freewrt.vpn.region 与 exitsel region 都为空）— 分流规则保持不动"
+        fi
+    else
+        country=$(/usr/sbin/freewrt-country-ips get-country 2>/dev/null)
+        [ -n "$country" ] || country=$(uci -q get freewrt.vpn.country || echo cn)
+        "$ROUTING" enable "$country" forward
+    fi
+}
+
+del_fw() {  # delete this script's rules by comment (forward and srcnat chains); idempotent
+    local c h
+    for c in forward srcnat; do
+        for h in $(nft -a list chain inet fw4 "$c" 2>/dev/null | grep "\"$TAG\"" | grep -oE 'handle [0-9]+' | cut -d' ' -f2); do
+            nft delete rule inet fw4 "$c" handle "$h" 2>/dev/null
+        done
+    done
+}
+
+add_fw() {
+    del_fw
+    nft insert rule inet fw4 forward iifname "br-lan" oifname "et-mesh" accept comment "\"$TAG\""
+    nft insert rule inet fw4 forward iifname "et-mesh" oifname "br-lan" ct state established,related accept comment "\"$TAG\""
+    nft insert rule inet fw4 forward oifname "et-mesh" tcp flags syn tcp option maxseg size set rt mtu comment "\"$TAG\""
+    nft insert rule inet fw4 srcnat oifname "et-mesh" masquerade comment "\"$TAG\""
+}
+
+# Installing without verifying is unsafe. The et-mesh directory existing (the caller checked) does not mean the kernel
+# can already route via it — there is a window where `ip route replace ... dev et-mesh` fails (non-zero exit),
+# and that exit code used to be ignored while drive_split_tunnel ran on. Result: split routing installed as if
+# the tunnel were up (the split-routing table's direct routes in place) while the two main-table fallbacks never pointed at
+# et-mesh — foreign traffic found no main-table match and fell through to the default route, **straight out the WAN**,
+# while UI and logs showed "mesh mode" with no sign of trouble. Reproduced on a test router with `ip route get`
+# (triggered by restarting the mesh instance repeatedly). Now: retry, then verify — continue only once both
+# fallbacks are confirmed on et-mesh; if they cannot be installed, return non-zero. Keeping the previous mode
+# beats the "split installed, tunnel down" exposed state.
+routes_on() {
+    local tries=0 ok=0 max="${FREEWRT_EGRESS_ROUTE_RETRIES:-10}" wait="${FREEWRT_EGRESS_ROUTE_SLEEP:-1}"
+    while [ "$tries" -lt "$max" ]; do
+        ip route replace 0.0.0.0/1 dev et-mesh 2>/dev/null
+        ip route replace 128.0.0.0/1 dev et-mesh 2>/dev/null
+        if ip route show 2>/dev/null | grep -q "^0.0.0.0/1 dev et-mesh" \
+           && ip route show 2>/dev/null | grep -q "^128.0.0.0/1 dev et-mesh"; then
+            ok=1; break
+        fi
+        tries=$((tries + 1))
+        sleep "$wait"
+    done
+    if [ "$ok" != 1 ]; then
+        logger -t freewrt-egress "et-mesh 主表兜底路由装不上（重试 ${tries} 次未成功），不驱动分流——避免裸奔到 WAN"
+        return 1
+    fi
+}
+
+routes_off() {
+    ip route del 0.0.0.0/1 dev et-mesh 2>/dev/null
+    ip route del 128.0.0.0/1 dev et-mesh 2>/dev/null
+}
+
+# ── ISP DNS host routes ────────────────────────────────────────────
+# Outbound direction, OpenVPN down, egress switched to mesh: LAN DNS went fully dark and the tunnel never came back.
+# The main-table 0/1+128/1 dev et-mesh routes also carried dnsmasq's default upstream — the WAN ISP resolver
+# handed out in resolv.conf.auto — into the mesh, out through a foreign exit. ISP resolvers answer only their own
+# customers, so every query timed out; dnsmasq hit its concurrent-query cap (150) and stopped answering; the router
+# could no longer resolve server names, OpenVPN could not return — a deadlock. Only VPN node IPs had a via-WAN
+# exception then; the ISP resolver had none.
+#
+# Same remedy as the OpenVPN server bypass routes: while the default route is off the WAN, give every nameserver in
+# resolv.conf.auto a /32 host route via the WAN gateway; withdraw them on switch-back. A host route beats the
+# /1 fallback in the main table and does not depend on nft marking (freewrt_output marks everything for WAN) being
+# installed, or installed in time — routes_on runs first and marking later, and that window is where the incident lived.
+# Do not point dnsmasq upstream at mesh DNS instead: outbound mode needs domestic resolvers for domestic CDN
+# answers (GeoDNS); mesh DNS would resolve domestic sites abroad and break the split design.
+RESOLV_AUTO="${FREEWRT_EGRESS_RESOLV:-/tmp/resolv.conf.d/resolv.conf.auto}"
+RESOLV_AUTO_LEGACY="${FREEWRT_EGRESS_RESOLV_LEGACY:-/tmp/resolv.conf.auto}"
+WAN_DNS_ROUTES_FILE="$RUN/wan-dns-host-routes"
+
+# Nameservers from resolv.conf.auto (IPv4, non-loopback), extracted exactly as freewrt-wan-dns-ip does;
+# only the first readable file (modern path first), matching it.
+wan_dns_nameservers() {
+    local f
+    for f in "$RESOLV_AUTO" "$RESOLV_AUTO_LEGACY"; do
+        [ -r "$f" ] || continue
+        awk '/^nameserver[[:space:]]/ {
+            ip=$2
+            if (ip ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && ip !~ /^127\./) print ip
+        }' "$f" 2>/dev/null
+        return 0
+    done
+}
+
+# WAN gateway / egress device: the main-table default route, excluding the tunnel line (same test as
+# freewrt-vpn-routing's get_wan_gateway/get_wan_device, additionally excluding et-mesh here).
+wan_gateway() { ip route show default 2>/dev/null | grep -v 'dev tun0' | grep -v 'dev et-mesh' | head -1 | awk '{print $3}'; }
+wan_device()  { ip route show default 2>/dev/null | grep -v 'dev tun0' | grep -v 'dev et-mesh' | head -1 | awk '{print $5}'; }
+
+wan_dns_host_routes_on() {
+    local gw dev ip n=0
+    # Withdraw the previous set first (a changed resolv.conf.auto or gateway must not leave stale routes behind), then install the new set; idempotent.
+    wan_dns_host_routes_off
+    gw=$(wan_gateway); dev=$(wan_device)
+    if [ -z "$gw" ] || [ -z "$dev" ]; then
+        logger -t freewrt-egress "找不到 WAN 默认路由，运营商 DNS 主机路由没装（mesh 模式下运营商解析器可能不可达）"
+        return 0
+    fi
+    mkdir -p "$RUN"
+    : > "$WAN_DNS_ROUTES_FILE.tmp"
+    for ip in $(wan_dns_nameservers | sort -u); do
+        ip route replace "$ip/32" via "$gw" dev "$dev" 2>/dev/null
+        echo "$ip $gw $dev" >> "$WAN_DNS_ROUTES_FILE.tmp"
+        n=$((n + 1))
+    done
+    mv -f "$WAN_DNS_ROUTES_FILE.tmp" "$WAN_DNS_ROUTES_FILE"
+    [ "$n" -gt 0 ] && logger -t freewrt-egress "运营商 DNS 主机路由：$n 个 nameserver 经 $gw dev $dev（防 mesh 默认路由把运营商解析器送出海外）"
+    return 0
+}
+
+wan_dns_host_routes_off() {
+    local ip gw dev
+    [ -f "$WAN_DNS_ROUTES_FILE" ] || return 0
+    while read -r ip gw dev; do
+        [ -n "$ip" ] && [ -n "$gw" ] && [ -n "$dev" ] && \
+            ip route del "$ip/32" via "$gw" dev "$dev" 2>/dev/null
+    done < "$WAN_DNS_ROUTES_FILE"
+    rm -f "$WAN_DNS_ROUTES_FILE"
+}
+
+# Upgrade leftovers from the old design (table 101 + `iif br-lan` priority 150): routers everywhere still carry
+# one ip rule and one table that the new version neither uses nor deletes. It sits before the main table and
+# diverts unmarked LAN traffic into table 101, bypassing the main table's verdict — most visibly after switching back to ovpn (table 101 still points at et-mesh).
+# Both mesh and ovpn paths run this unconditionally; idempotent; with no leftovers both commands fail silently.
+drop_legacy_table101() {
+    ip rule del iif br-lan lookup 101 pri 150 2>/dev/null && \
+        logger -t freewrt-egress "清掉旧版遗留的 ip rule（iif br-lan → 表 101，优先级 150）"
+    ip route flush table 101 2>/dev/null
+}
+
+set_mode() { mkdir -p "$RUN"; echo "$1" > "$MODE_FILE.tmp" && mv -f "$MODE_FILE.tmp" "$MODE_FILE"; }
+
+case "$1" in
+    mesh)
+        [ -d "$NETDIR/et-mesh" ] || { logger -t freewrt-egress "没有 et-mesh，不能切到组网出口"; exit 1; }
+        drop_legacy_table101
+        # Pin ISP DNS to the WAN first, then move the default route — no window where the ISP resolver
+        # is carried into the mesh. If routes_on fails, withdraw the host routes too, keeping
+        # "host routes present <=> mesh mode".
+        wan_dns_host_routes_on
+        # set_mode must wait until routes_on is verified: written earlier, the exit-mode file would already
+        # claim "mesh" while the routes never landed, and every later log/UI state would believe the lie.
+        if ! routes_on; then
+            wan_dns_host_routes_off
+            exit 1
+        fi
+        set_mode mesh
+        add_fw
+        # Same order as the OpenVPN path: tunnel fallback routes first, then drive split routing.
+        # Also like it, freewrt-vpn-routing's exit code is not a gate — it logs its own failures, and with
+        # the routes already installed, rolling back for its failure would leave a harder-to-read half state.
+        drive_split_tunnel
+        logger -t freewrt-egress "出口形态 → mesh（隧道兜底路由 → et-mesh，分流按 freewrt-vpn-routing 原有逻辑）"
+        ;;
+    ovpn)
+        set_mode ovpn
+        routes_off
+        # The default route is back on the WAN, so the ISP DNS host routes are no longer needed; withdraw them
+        # (the reverse order leaves a moment with neither host routes nor a WAN default).
+        wan_dns_host_routes_off
+        drop_legacy_table101
+        del_fw
+        logger -t freewrt-egress "出口形态 → ovpn（局域网隧道流量经 tun0）"
+        ;;
+    apply-fw)
+        if [ "$(mode)" = mesh ]; then add_fw; else del_fw; fi
+        ;;
+    status)
+        echo "mode=$(mode)"
+        ;;
+    *)
+        echo "用法: $0 mesh|ovpn|apply-fw|status" >&2
+        exit 2
+        ;;
+esac

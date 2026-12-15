@@ -1,0 +1,889 @@
+<%
+local util = require("luci.util")
+local http = require("luci.http")
+local json = require("cjson")
+
+-- Get language from LuCI system setting
+local uci = require("luci.model.uci").cursor()
+local lang = uci:get("luci", "main", "lang") or "auto"
+lang = lang:match("^%s*(.-)%s*$")
+
+-- When "auto", detect from browser Accept-Language header
+if lang == "" or lang == "auto" then
+    local accept = http.getenv("HTTP_ACCEPT_LANGUAGE") or ""
+    -- Parse first preferred language (e.g. "zh-CN,zh;q=0.9,en;q=0.8")
+    local primary = accept:match("^([^,;]+)")
+    if primary then
+        primary = primary:match("^%s*(.-)%s*$")
+        -- Map browser lang codes
+        local browser_map = {
+            zh = "zh-CN", ["zh-cn"] = "zh-CN", ["zh-hans"] = "zh-CN",
+            ["zh-tw"] = "zh-TW", ["zh-hk"] = "zh-TW", ["zh-hant"] = "zh-TW",
+            ja = "ja", ko = "ko", de = "de", fr = "fr", es = "es",
+            pt = "pt", ru = "ru", ar = "ar", fa = "fa", hi = "hi",
+            id = "id", th = "th", tr = "tr", vi = "vi"
+        }
+        local short = primary:lower():match("^(%a+%-?%a*)")
+        lang = browser_map[short] or browser_map[short:match("^(%a+)")] or "en"
+    else
+        lang = "en"
+    end
+end
+
+-- Map LuCI lang codes to our i18n keys
+local lang_map = {
+    zh_Hans = "zh-CN", zh_Hant = "zh-TW",
+    ["zh-cn"] = "zh-CN", ["zh-tw"] = "zh-TW",
+    zh_cn = "zh-CN", zh_tw = "zh-TW",
+    pt_br = "pt", pt_BR = "pt"
+}
+lang = lang_map[lang] or lang
+
+-- Load i18n from external files (only en + selected language are included in firmware)
+local i18n_dir = "/usr/lib/lua/luci/view/vpn/i18n/"
+local function load_lang(code)
+    local ok, data = pcall(dofile, i18n_dir .. code .. ".lua")
+    if ok then return data end
+    return nil
+end
+
+local i18n = {}
+i18n["en"] = load_lang("en") or {}
+if lang ~= "en" then
+    i18n[lang] = load_lang(lang)
+end
+local t = i18n[lang] or i18n["en"]
+
+-- Provider page state (docs/provider.md). Rendered server-side so the form
+-- is correct before the first status poll; loadStatus() keeps it fresh.
+local provider = (uci:get("freewrt", "main", "provider") or ""):gsub("%s+", "")
+if provider == "" then provider = "manual" end
+local is_manual = (provider == "manual")
+
+local function file_present(path)
+    local f = io.open(path, "r")
+    if not f then return false end
+    local data = f:read(1)
+    f:close()
+    return data ~= nil
+end
+local manual_present = file_present("/etc/freewrt/manual.ovpn")
+local manual_user = ""
+do
+    local f = io.open("/etc/freewrt/manual.auth", "r")
+    if f then manual_user = f:read("*l") or ""; f:close() end
+end
+
+local mesh_peers = uci:get("freewrt", "mesh", "peers")
+if type(mesh_peers) == "string" then mesh_peers = { mesh_peers } end
+mesh_peers = mesh_peers or {}
+
+local root_pw_set = true
+do
+    local f = io.open("/etc/shadow", "r")
+    if f then
+        for line in f:lines() do
+            local field = line:match("^root:([^:]*):")
+            if field ~= nil then
+                root_pw_set = not (field == "" or field == "!" or field == "*")
+                break
+            end
+        end
+        f:close()
+    end
+end
+
+local wifi_key = ""
+uci:foreach("wireless", "wifi-iface", function(s)
+    if wifi_key == "" and s.key then wifi_key = s.key end
+end)
+
+local function esc(s)
+    return (tostring(s or ""):gsub("&", "&amp;"):gsub("<", "&lt;")
+        :gsub(">", "&gt;"):gsub('"', "&quot;"))
+end
+%>
+
+<%+header%>
+
+<style>
+#vpn-status-badge { display:inline-block; padding:2px 8px; border-radius:3px; font-size:12px; font-weight:bold; }
+#vpn-status-badge.connected { background:#dff0d8; color:#3c763d; border:1px solid #d6e9c6; }
+#vpn-status-badge.disconnected { background:#f2dede; color:#a94442; border:1px solid #ebccd1; }
+.cbi-value-description { font-size:90%; color:#999; }
+
+/* Global busy overlay — grays out the entire settings panel during write
+   ops (provider save / split-mode switch). pointer-events capture all
+   clicks so even keyboard-driven users can't double-fire. */
+.vpn-busy-overlay {
+    position: absolute; top:0; left:0; right:0; bottom:0;
+    background: rgba(0,0,0,0.75);
+    z-index: 9990;
+    display: none;
+    cursor: progress;
+}
+.vpn-busy-overlay.visible { display: block; }
+.vpn-busy-spinner {
+    position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+    background: var(--background-color-high); color: var(--text-color-high);
+    padding: 14px 24px; border-radius: 4px;
+    box-shadow: 0 4px 16px rgba(0,0,0,0.25);
+    font-size: 14px; font-weight: 500;
+    border: 1px solid var(--border-color-high);
+}
+.vpn-busy-spinner::before {
+    content: ""; display: inline-block; width: 14px; height: 14px;
+    margin-right: 10px; vertical-align: middle;
+    border: 2px solid var(--border-color-high);
+    border-top-color: rgba(82,168,236,0.9);
+    border-radius: 50%;
+    animation: vpn-busy-spin 0.7s linear infinite;
+}
+@keyframes vpn-busy-spin { to { transform: rotate(360deg); } }
+</style>
+
+<div class="cbi-map" style="position:relative;">
+    <!-- Global busy overlay (covers entire cbi-map). Shown by setBusyOverlay(). -->
+    <div id="vpn-busy-overlay" class="vpn-busy-overlay">
+        <div id="vpn-busy-spinner" class="vpn-busy-spinner"><%= t.busy_processing %></div>
+    </div>
+
+    <h2><%= t.vpn_settings %></h2>
+
+    <div id="root-password-banner" class="alert-message warning"
+         style="display:<%= root_pw_set and "none" or "block" %>;margin-bottom:12px;">
+        <%= t.root_password_warning %>
+        <a href="<%=luci.dispatcher.build_url("admin/system/admin")%>"><%= t.root_password_set %></a>
+    </div>
+
+    <!-- Provider -->
+    <fieldset class="cbi-section" id="cbi-vpn-provider">
+        <legend><%= t.provider %></legend>
+        <div class="cbi-section-node">
+            <div class="cbi-value">
+                <label class="cbi-value-title"><%= t.vpn_status %></label>
+                <div class="cbi-value-field"><span id="vpn-status-badge" class="disconnected"><%= t.disconnected %></span></div>
+            </div>
+            <div class="cbi-value">
+                <label class="cbi-value-title"><%= t.provider_current %></label>
+                <div class="cbi-value-field">
+                    <strong id="provider-name"><%= is_manual and t.provider_manual or esc(provider) %></strong>
+                    <span id="provider-ready" class="cbi-value-description"></span>
+                </div>
+            </div>
+            <div id="provider-status-rows"></div>
+            <div class="cbi-value" id="exit-current-row" style="display:none;">
+                <label class="cbi-value-title"><%= t.exit_current %></label>
+                <div class="cbi-value-field"><span id="exit-current-text"></span></div>
+            </div>
+<% if wifi_key ~= "" then %>
+            <div class="cbi-value">
+                <label class="cbi-value-title"><%= t.wifi_key_label %></label>
+                <div class="cbi-value-field">
+                    <span id="wifi-key" style="font-family:monospace;"><%= esc(wifi_key) %></span>
+                    <br/><span class="cbi-value-description"><%= t.wifi_key_desc %></span>
+                </div>
+            </div>
+<% end %>
+        </div>
+    </fieldset>
+
+<% if is_manual then %>
+    <!-- Manual provider: .ovpn upload + optional credentials + mesh -->
+    <fieldset class="cbi-section" id="cbi-vpn-manual">
+        <legend><%= t.provider_manual %></legend>
+        <div class="cbi-section-node">
+            <div class="cbi-value">
+                <label class="cbi-value-title"><%= t.ovpn_upload %></label>
+                <div class="cbi-value-field">
+                    <input type="file" id="ovpn-file" accept=".ovpn" />
+                    <br/><span class="cbi-value-description" id="ovpn-present"><%= manual_present and t.ovpn_present or t.ovpn_absent %></span>
+                    <br/><span class="cbi-value-description"><%= t.ovpn_upload_desc %></span>
+                </div>
+            </div>
+            <div class="cbi-value">
+                <label class="cbi-value-title"><%= t.username %></label>
+                <div class="cbi-value-field">
+                    <input type="text" id="manual-username" class="cbi-input-text" value="<%= esc(manual_user) %>" autocomplete="off" />
+                </div>
+            </div>
+            <div class="cbi-value">
+                <label class="cbi-value-title"><%= t.password %></label>
+                <div class="cbi-value-field">
+                    <input type="password" id="manual-password" class="cbi-input-text" value="" autocomplete="new-password" />
+                    <br/><span class="cbi-value-description"><%= t.manual_auth_desc %></span>
+                </div>
+            </div>
+        </div>
+    </fieldset>
+
+    <fieldset class="cbi-section" id="cbi-vpn-mesh">
+        <legend><%= t.mesh_title %></legend>
+        <div class="cbi-section-node">
+            <div class="cbi-value">
+                <label class="cbi-value-title"><%= t.mesh_enabled %></label>
+                <div class="cbi-value-field">
+                    <label><input type="checkbox" id="mesh-enabled"<%= uci:get("freewrt", "mesh", "enabled") == "1" and " checked" or "" %> /> <%= t.auto_region_on %></label>
+                </div>
+            </div>
+            <div class="cbi-value">
+                <label class="cbi-value-title"><%= t.mesh_network_name %></label>
+                <div class="cbi-value-field">
+                    <input type="text" id="mesh-network-name" class="cbi-input-text" value="<%= esc(uci:get("freewrt", "mesh", "network_name")) %>" />
+                </div>
+            </div>
+            <div class="cbi-value">
+                <label class="cbi-value-title"><%= t.mesh_secret %></label>
+                <div class="cbi-value-field">
+                    <input type="password" id="mesh-secret" class="cbi-input-text" value="<%= esc(uci:get("freewrt", "mesh", "secret")) %>" autocomplete="off" />
+                </div>
+            </div>
+            <div class="cbi-value">
+                <label class="cbi-value-title"><%= t.mesh_peers %></label>
+                <div class="cbi-value-field">
+                    <textarea id="mesh-peers" rows="3" style="width:320px;"><%= esc(table.concat(mesh_peers, "\n")) %></textarea>
+                    <br/><span class="cbi-value-description"><%= t.mesh_peers_desc %></span>
+                </div>
+            </div>
+            <div class="cbi-value">
+                <label class="cbi-value-title"><%= t.mesh_ipv4 %></label>
+                <div class="cbi-value-field">
+                    <input type="text" id="mesh-ipv4" class="cbi-input-text" value="<%= esc(uci:get("freewrt", "mesh", "ipv4")) %>" placeholder="10.0.0.2/16" />
+                </div>
+            </div>
+            <div class="cbi-value">
+                <label class="cbi-value-title"><%= t.mesh_exit %></label>
+                <div class="cbi-value-field">
+                    <label><input type="checkbox" id="mesh-exit"<%= uci:get("freewrt", "mesh", "exit") == "1" and " checked" or "" %> /> <%= t.auto_region_on %></label>
+                    <br/><span class="cbi-value-description"><%= t.mesh_exit_desc %></span>
+                </div>
+            </div>
+            <div class="cbi-value">
+                <label class="cbi-value-title">&nbsp;</label>
+                <div class="cbi-value-field">
+                    <input type="button" class="cbi-button cbi-button-apply" id="btn-provider-save" onclick="saveProvider()" value="<%= t.provider_save %>" />
+                    <input type="button" class="cbi-button cbi-button-remove" id="btn-provider-remove" onclick="removeProvider()" value="<%= t.ovpn_remove %>"<%= manual_present and "" or ' style="display:none;"' %> />
+                    <span id="provider-save-msg" style="margin-left:10px;display:none;"></span>
+                </div>
+            </div>
+        </div>
+    </fieldset>
+<% end %>
+
+    <!-- Split Tunneling -->
+    <fieldset class="cbi-section" id="cbi-vpn-split">
+        <legend><%= t.split_tunnel %></legend>
+        <div class="cbi-section-node">
+            <div class="cbi-value">
+                <label class="cbi-value-title"><%= t.split_tunnel %></label>
+                <div class="cbi-value-field">
+<%
+local _enabled = luci.model.uci:get("freewrt", "vpn", "split_tunnel") or "1"
+local _mode = luci.model.uci:get("freewrt", "vpn", "split_mode") or "forward"
+local _init = (_enabled ~= "1") and "off" or _mode
+local function _ck(v) return (_init == v) and ' checked' or '' end
+%>
+                    <label style="margin-right:16px;"><input type="radio" name="split-mode" value="off" onchange="setSplitMode('off')"<%= _ck("off") %> /> <%= t.split_off %></label>
+                    <label style="margin-right:16px;"><input type="radio" name="split-mode" value="forward" onchange="setSplitMode('forward')"<%= _ck("forward") %> /> <%= t.split_forward %></label>
+                    <label><input type="radio" name="split-mode" value="reverse" onchange="setSplitMode('reverse')"<%= _ck("reverse") %> /> <%= t.split_reverse %></label>
+                </div>
+            </div>
+            <div class="cbi-value" id="split-mode-desc-row">
+                <label class="cbi-value-title">&nbsp;</label>
+                <div class="cbi-value-field">
+                    <span class="cbi-value-description" id="split-mode-desc"></span>
+                </div>
+            </div>
+            <!-- Blocked-sites-only mode (on by default, can be turned off here). Forward split only. -->
+            <div class="cbi-value" id="split-gfw-row"<%= (_init == "forward") and "" or ' style="display:none;"' %>>
+                <label class="cbi-value-title"><%= t.gfw_only %></label>
+                <div class="cbi-value-field">
+                    <label><input type="checkbox" id="gfw-only" onchange="setGfwOnly(this.checked)"<%= ((luci.model.uci:get("freewrt", "vpn", "gfw_only") or "1") == "1") and " checked" or "" %> /> <%= t.auto_region_on %></label>
+                    <br/><span class="cbi-value-description"><%= t.gfw_only_desc %></span>
+                </div>
+            </div>
+<%
+-- The auto-select switch is shown on all router tiers; the default is off
+-- on both. Providers without provider_regions make exitsel a no-op.
+local _auto = (luci.model.uci:get("freewrt", "vpn", "auto_region") == "1")
+%>
+            <div class="cbi-value" id="auto-region-row">
+                <label class="cbi-value-title"><%= t.auto_region %></label>
+                <div class="cbi-value-field">
+                    <label><input type="checkbox" id="auto-region" onchange="setAutoRegion(this.checked)"<%= _auto and " checked" or "" %> /> <%= t.auto_region_on %></label>
+                    <br/><span class="cbi-value-description"><%= t.auto_region_desc %></span>
+                </div>
+            </div>
+            <div class="cbi-value" id="split-country-row">
+                <label class="cbi-value-title"><%= t.your_country %></label>
+                <div class="cbi-value-field">
+                    <span id="detection-flag"></span> <span id="detection-title"><%= t.detecting %></span>
+                    &mdash; <span id="detection-ip" style="font-family:monospace;">-</span>
+                    <input type="button" class="cbi-button cbi-button-action" id="btn-detect" onclick="auto_detect()" value="<%= t.auto_detect %>" style="margin-left:8px;" />
+                </div>
+            </div>
+            <div class="cbi-value" id="split-count-row">
+                <label class="cbi-value-title"><%= t.count %></label>
+                <div class="cbi-value-field">
+                    <span id="info-country">-</span> &mdash; <span id="info-count">-</span>
+                </div>
+            </div>
+        </div>
+    </fieldset>
+
+    <!-- Video Acceleration -->
+    <fieldset class="cbi-section" id="cbi-vpn-video">
+        <legend><%= t.video_direct_title %></legend>
+        <div class="cbi-section-node">
+            <div class="cbi-value">
+                <label class="cbi-value-title"><%= t.video_direct_enable %></label>
+                <div class="cbi-value-field">
+                    <label><input type="checkbox" id="video-toggle" onchange="videoToggle(this.checked)" /></label>
+                </div>
+            </div>
+            <div class="cbi-value">
+                <label class="cbi-value-title"><%= t.video_status_remote %> / <%= t.video_status_local %></label>
+                <div class="cbi-value-field">
+                    <span id="video-remote-count">-</span>
+                    <% local video_url = luci.model.uci:get("freewrt", "lists", "video_url") %>
+                    <% if video_url and video_url ~= "" then %>
+                    (<a href="<%=pcdata(video_url)%>" target="_blank" rel="noopener"><%= t.video_view_remote_list %></a>)
+                    <% end %>
+                    / <span id="video-local-count">-</span>
+                </div>
+            </div>
+            <div class="cbi-value">
+                <label class="cbi-value-title"><%= t.video_status_set %></label>
+                <div class="cbi-value-field">
+                    <span id="video-set-count">-</span> IPs
+                </div>
+            </div>
+            <div class="cbi-value">
+                <label class="cbi-value-title"><%= t.video_status_last_refresh %></label>
+                <div class="cbi-value-field">
+                    <span id="video-last-refresh"><%= t.video_status_never %></span>
+                    <input type="button" class="cbi-button cbi-button-action" id="video-refresh-btn" onclick="videoRefresh()" value="<%= t.video_refresh_button %>" style="margin-left:8px;" />
+                </div>
+            </div>
+            <div class="cbi-value">
+                <label class="cbi-value-title"><%= t.video_local_add %></label>
+                <div class="cbi-value-field">
+                    <input type="text" id="video-add-input" placeholder="<%= t.video_local_placeholder %>" style="width:240px;" />
+                    <input type="button" class="cbi-button cbi-button-save" onclick="videoAdd()" value="<%= t.video_local_add %>" />
+                </div>
+            </div>
+            <div class="cbi-value">
+                <label class="cbi-value-title"><%= t.video_status_local %></label>
+                <div class="cbi-value-field">
+                    <ul id="video-local-list" style="list-style:none; padding:0; margin:0;"></ul>
+                </div>
+            </div>
+        </div>
+    </fieldset>
+</div>
+
+<script>
+var vpnData = {
+    connected: false,
+    splitEnabled: <%= (luci.model.uci:get("freewrt", "vpn", "split_tunnel") or "1") == "1" and "true" or "false" %>,
+    splitMode: '<%= luci.model.uci:get("freewrt", "vpn", "split_mode") or "forward" %>',
+    currentCountry: 'cn',
+    currentCountryName: 'China',
+    currentCountryFlag: '',
+    ipCount: 0,
+    detected: false,
+    detectedIp: '',
+    detectedCountry: '',
+    detectedCountryName: '',
+    detectedCountryFlag: '',
+    t: <%= util.serialize_json(t) %>
+};
+
+function updateUI() {
+    var badge = document.getElementById('vpn-status-badge');
+
+    if (vpnData.connected) {
+        badge.className = 'connected';
+        badge.textContent = vpnData.t.connected;
+    } else {
+        badge.className = 'disconnected';
+        badge.textContent = vpnData.t.disconnected;
+    }
+
+    // Update split mode radio buttons
+    var activeMode = vpnData.splitEnabled ? vpnData.splitMode : 'off';
+    var radios = document.querySelectorAll('input[name="split-mode"]');
+    radios.forEach(function(r) { r.checked = (r.value === activeMode); });
+
+    // Show/hide description and country rows based on mode
+    var descRow = document.getElementById('split-mode-desc-row');
+    var countryRow = document.getElementById('split-country-row');
+    var countRow = document.getElementById('split-count-row');
+    var gfwRow = document.getElementById('split-gfw-row');
+    var gfwBox = document.getElementById('gfw-only');
+    // The blocked-sites-only switch only applies to forward split mode
+    if (gfwRow) gfwRow.style.display = (activeMode === 'forward') ? '' : 'none';
+    if (gfwBox && typeof vpnData.gfwOnly === 'boolean' && !uiBusy) gfwBox.checked = vpnData.gfwOnly;
+    var descEl = document.getElementById('split-mode-desc');
+
+    if (activeMode === 'off') {
+        if (descRow) descRow.style.display = 'none';
+        if (countryRow) countryRow.style.display = 'none';
+        if (countRow) countRow.style.display = 'none';
+    } else {
+        if (descRow) descRow.style.display = '';
+        if (countryRow) countryRow.style.display = (activeMode === 'forward') ? '' : 'none';
+        if (countRow) countRow.style.display = '';
+        if (descEl) {
+            descEl.textContent = activeMode === 'forward' ? vpnData.t.split_forward_desc : vpnData.t.split_reverse_desc;
+        }
+    }
+
+    var countryName = vpnData.detected ? vpnData.detectedCountryName : vpnData.currentCountryName;
+    var countryFlag = vpnData.detected ? vpnData.detectedCountryFlag : vpnData.currentCountryFlag;
+
+    document.getElementById('info-country').textContent = countryFlag + ' ' + countryName;
+    document.getElementById('info-count').textContent = vpnData.ipCount + ' ' + vpnData.t.routes_count;
+}
+
+var uiBusy = false;
+
+// Map a backend op_name string ("provider_save", etc.) to the user-facing
+// localized label via op_label_* i18n keys. Falls back to the raw op
+// name if no translation exists.
+function opLabel(op) {
+    if (!op) return '';
+    return (vpnData.t['op_label_' + op]) || op;
+}
+
+// Show/hide the global busy overlay. Linked to uiBusy so all existing
+// uiBusy gates automatically trigger the visual lock.
+function setBusyOverlay(on, msg) {
+    var ov = document.getElementById('vpn-busy-overlay');
+    var sp = document.getElementById('vpn-busy-spinner');
+    if (!ov) return;
+    if (on) {
+        if (sp && msg) sp.textContent = msg;
+        ov.classList.add('visible');
+    } else {
+        ov.classList.remove('visible');
+    }
+}
+
+function busyAlert(r) {
+    alert((vpnData.t.op_in_progress || 'Another operation in progress') + ': ' + opLabel(r.current_op));
+}
+
+function saveProvider() {
+    if (uiBusy) return;
+    uiBusy = true;
+    setBusyOverlay(true, vpnData.t.busy_provider_saving);
+    var msg = document.getElementById('provider-save-msg');
+    if (msg) msg.style.display = 'none';
+    var release = function() {
+        uiBusy = false;
+        setBusyOverlay(false);
+        loadStatus();
+    };
+    var form = new FormData();
+    var fileInput = document.getElementById('ovpn-file');
+    if (fileInput && fileInput.files.length > 0) {
+        form.append('ovpn_file', fileInput.files[0]);
+    }
+    form.append('manual_username', document.getElementById('manual-username').value);
+    form.append('manual_password', document.getElementById('manual-password').value);
+    form.append('mesh_enabled', document.getElementById('mesh-enabled').checked ? '1' : '0');
+    form.append('mesh_network_name', document.getElementById('mesh-network-name').value);
+    form.append('mesh_secret', document.getElementById('mesh-secret').value);
+    form.append('mesh_peers', document.getElementById('mesh-peers').value);
+    form.append('mesh_ipv4', document.getElementById('mesh-ipv4').value);
+    form.append('mesh_exit', document.getElementById('mesh-exit').checked ? '1' : '0');
+    fetch('<%=luci.dispatcher.build_url("admin/services/vpn/api_provider_save")%>', {
+        method: 'POST',
+        credentials: 'same-origin',
+        body: form
+    }).then(function(r) {
+        return r.json().then(function(d) { return { status: r.status, data: d }; });
+    }).then(function(res) {
+        if (res.status === 423) {
+            busyAlert(res.data);
+        } else if (res.data.success) {
+            if (msg) {
+                msg.textContent = vpnData.t.provider_saved;
+                msg.style.color = '#3c763d';
+                msg.style.display = 'inline';
+            }
+            if (fileInput) fileInput.value = '';
+            document.getElementById('manual-password').value = '';
+        } else if (msg) {
+            msg.textContent = vpnData.t.provider_save_fail;
+            msg.style.color = '#a94442';
+            msg.style.display = 'inline';
+        }
+    }).catch(function() {
+        if (msg) {
+            msg.textContent = vpnData.t.provider_save_fail;
+            msg.style.color = '#a94442';
+            msg.style.display = 'inline';
+        }
+    }).finally(release);
+}
+
+function removeProvider() {
+    if (uiBusy) return;
+    uiBusy = true;
+    setBusyOverlay(true, vpnData.t.busy_provider_saving);
+    var release = function() {
+        uiBusy = false;
+        setBusyOverlay(false);
+        loadStatus();
+    };
+    fetch('<%=luci.dispatcher.build_url("admin/services/vpn/api_provider_remove")%>', {
+        method: 'POST',
+        credentials: 'same-origin'
+    }).then(function(r) {
+        return r.json().then(function(d) { return { status: r.status, data: d }; });
+    }).then(function(res) {
+        if (res.status === 423) busyAlert(res.data);
+    }).catch(function() {}).finally(release);
+}
+
+function setSplitMode(mode) {
+    if (uiBusy) return;
+    uiBusy = true;
+    setBusyOverlay(true, vpnData.t.busy_split_switching);
+    var release = function() {
+        uiBusy = false;
+        setBusyOverlay(false);
+        loadStatus();
+    };
+    var xhr = new XMLHttpRequest();
+    xhr.open('POST', '/cgi-bin/luci/admin/services/vpn/api_set_split', true);
+    xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded');
+    xhr.onload = function() {
+        try {
+            if (xhr.status === 423) {
+                busyAlert(JSON.parse(xhr.responseText));
+            } else {
+                JSON.parse(xhr.responseText);
+                vpnData.splitEnabled = (mode !== 'off');
+                vpnData.splitMode = (mode === 'off') ? 'forward' : mode;
+                updateUI();
+            }
+        } catch (e) { console.error(e); }
+        release();
+    };
+    xhr.onerror = release;
+    xhr.send('mode=' + encodeURIComponent(mode));
+}
+
+// Blocked-sites-only switch (freewrt.vpn.gfw_only). The backend reloads the
+// routing rules and rewrites the DNS config.
+function setGfwOnly(on) {
+    if (uiBusy) return;
+    uiBusy = true;
+    setBusyOverlay(true, vpnData.t.busy_split_switching);
+    var box = document.getElementById('gfw-only');
+    var release = function() {
+        uiBusy = false;
+        setBusyOverlay(false);
+        loadStatus();
+    };
+    var xhr = new XMLHttpRequest();
+    xhr.open('POST', '/cgi-bin/luci/admin/services/vpn/api_set_gfw_only', true);
+    xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded');
+    xhr.onload = function() {
+        try {
+            if (xhr.status === 423) {
+                busyAlert(JSON.parse(xhr.responseText));
+                if (box) box.checked = !on;
+            } else {
+                JSON.parse(xhr.responseText);
+            }
+        } catch (e) { console.error(e); if (box) box.checked = !on; }
+        release();
+    };
+    xhr.onerror = function() { if (box) box.checked = !on; release(); };
+    xhr.send('on=' + (on ? '1' : '0'));
+}
+
+function setAutoRegion(on) {
+    if (uiBusy) return;
+    uiBusy = true;
+    setBusyOverlay(true, vpnData.t.busy_auto_region);
+    var box = document.getElementById('auto-region');
+    var release = function() {
+        uiBusy = false;
+        setBusyOverlay(false);
+        loadStatus();
+    };
+    var xhr = new XMLHttpRequest();
+    xhr.open('POST', '/cgi-bin/luci/admin/services/vpn/api_set_auto_region', true);
+    xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded');
+    xhr.onload = function() {
+        try {
+            if (xhr.status === 423) {
+                busyAlert(JSON.parse(xhr.responseText));
+                if (box) box.checked = !on;
+            } else {
+                var r2 = JSON.parse(xhr.responseText);
+                if (!r2.success && box) box.checked = !on;
+            }
+        } catch (e) { console.error(e); if (box) box.checked = !on; }
+        release();
+    };
+    xhr.onerror = function() { if (box) box.checked = !on; release(); };
+    xhr.send('on=' + (on ? '1' : '0'));
+}
+
+function auto_detect() {
+    var btn = document.getElementById('btn-detect');
+    var title = document.getElementById('detection-title');
+    var flag = document.getElementById('detection-flag');
+    var ip = document.getElementById('detection-ip');
+    if (btn) { btn.disabled = true; btn.value = vpnData.t.detecting; }
+    if (title) title.textContent = vpnData.t.detecting;
+    if (flag) flag.textContent = '';
+    if (ip) ip.textContent = '-';
+
+    var xhr = new XMLHttpRequest();
+    xhr.open('GET', '/cgi-bin/luci/admin/services/vpn/api_detect', true);
+    xhr.onload = function() {
+        if (btn) { btn.disabled = false; btn.value = vpnData.t.auto_detect; }
+        try {
+            var r = JSON.parse(xhr.responseText);
+            if (r.success) {
+                vpnData.detected = true;
+                vpnData.detectedIp = r.detected_ip || r.ip || '';
+                vpnData.detectedCountry = r.country || '';
+                vpnData.detectedCountryName = r.country_name || '';
+                vpnData.detectedCountryFlag = r.country_flag || '';
+                vpnData.ipCount = r.ip_count || 0;
+                vpnData.currentCountry = r.country || vpnData.currentCountry;
+                if (flag) flag.textContent = vpnData.detectedCountryFlag;
+                if (title) title.textContent = vpnData.detectedCountryName;
+                if (ip) ip.textContent = vpnData.detectedIp;
+            } else {
+                if (title) title.textContent = vpnData.t.detection_failed;
+            }
+        } catch (e) { if (title) title.textContent = vpnData.t.detection_failed; }
+        updateUI();
+    };
+    xhr.onerror = function() {
+        if (btn) { btn.disabled = false; btn.value = vpnData.t.auto_detect; }
+        if (title) title.textContent = vpnData.t.detection_failed;
+    };
+    xhr.send();
+}
+
+function renderProviderStatus(status) {
+    var holder = document.getElementById('provider-status-rows');
+    if (!holder) return;
+    holder.innerHTML = '';
+    if (!status) return;
+    var labels = {
+        user: vpnData.t.provider_user,
+        expires: vpnData.t.valid_until,
+        plan: vpnData.t.provider_plan
+    };
+    ['user', 'plan', 'expires'].forEach(function(key) {
+        if (!status[key]) return;
+        var row = document.createElement('div');
+        row.className = 'cbi-value';
+        var label = document.createElement('label');
+        label.className = 'cbi-value-title';
+        label.textContent = labels[key] || key;
+        var field = document.createElement('div');
+        field.className = 'cbi-value-field';
+        field.textContent = status[key];
+        row.appendChild(label);
+        row.appendChild(field);
+        holder.appendChild(row);
+    });
+}
+
+function loadStatus() {
+    var xhr = new XMLHttpRequest();
+    xhr.open('GET', '/cgi-bin/luci/admin/services/vpn/api', true);
+    xhr.onload = function() {
+        try {
+            var r = JSON.parse(xhr.responseText);
+            vpnData.connected = r.vpn_connected;
+            vpnData.splitEnabled = r.split_tunnel;
+            vpnData.splitMode = r.split_mode || 'forward';
+            if (typeof r.gfw_only === 'boolean') vpnData.gfwOnly = r.gfw_only;
+            vpnData.currentCountry = r.current_country || 'cn';
+            vpnData.currentCountryName = r.current_country_name || 'China';
+            vpnData.currentCountryFlag = r.current_country_flag || '';
+            vpnData.ipCount = r.ip_count || 0;
+            vpnData.detected = r.detected || false;
+            vpnData.detectedIp = r.detected_ip || '';
+            vpnData.detectedCountry = r.detected_country || '';
+            vpnData.detectedCountryName = r.detected_country_name || '';
+            vpnData.detectedCountryFlag = r.detected_country_flag || '';
+            vpnData.exitCurrent = r.exit_current || null;
+
+            var readyEl = document.getElementById('provider-ready');
+            if (readyEl) {
+                readyEl.textContent = '— ' + (r.provider_ready
+                    ? vpnData.t.provider_ready : vpnData.t.provider_not_ready);
+            }
+            renderProviderStatus(r.provider_status || null);
+
+            var presentEl = document.getElementById('ovpn-present');
+            if (presentEl) {
+                presentEl.textContent = r.manual_config_present
+                    ? vpnData.t.ovpn_present : vpnData.t.ovpn_absent;
+            }
+            var removeBtn = document.getElementById('btn-provider-remove');
+            if (removeBtn) removeBtn.style.display = r.manual_config_present ? '' : 'none';
+
+            var banner = document.getElementById('root-password-banner');
+            if (banner) banner.style.display = r.root_password_set ? 'none' : 'block';
+
+            (function() {
+                var row = document.getElementById('exit-current-row');
+                var txt = document.getElementById('exit-current-text');
+                var ec = vpnData.exitCurrent;
+                if (!row || !txt) return;
+                if (!ec) { row.style.display = 'none'; return; }
+                txt.textContent = ec.via === 'mesh'
+                    ? (vpnData.t.exit_via_mesh || 'Mesh exit %s').replace('%s', ec.target)
+                    : (vpnData.t.exit_via_openvpn || '%s (OpenVPN)').replace('%s', ec.target);
+                row.style.display = '';
+            })();
+            if (vpnData.detected) {
+                var flag = document.getElementById('detection-flag');
+                var title = document.getElementById('detection-title');
+                var ip = document.getElementById('detection-ip');
+                if (flag) flag.textContent = vpnData.detectedCountryFlag;
+                if (title) title.textContent = vpnData.detectedCountryName;
+                if (ip) ip.textContent = vpnData.detectedIp;
+            }
+            updateUI();
+        } catch (e) { console.error(e); }
+    };
+    xhr.send();
+}
+
+window.addEventListener('DOMContentLoaded', function() {
+    loadStatus();
+    // Only auto-detect if not already detected by loadStatus
+    setTimeout(function() { if (!vpnData.detected) auto_detect(); }, 2000);
+    setInterval(function() { if (!uiBusy) loadStatus(); }, 5000);
+    videoLoadStatus();
+    setInterval(videoLoadStatus, 10000);
+});
+
+// =========================================================================
+// Video Direct panel
+// =========================================================================
+
+var videoRPC = {
+    status:  '<%=luci.dispatcher.build_url("admin/services/vpn/api_video_status")%>',
+    refresh: '<%=luci.dispatcher.build_url("admin/services/vpn/api_video_refresh")%>',
+    toggle:  '<%=luci.dispatcher.build_url("admin/services/vpn/api_video_toggle")%>',
+    add:     '<%=luci.dispatcher.build_url("admin/services/vpn/api_video_add")%>',
+    remove:  '<%=luci.dispatcher.build_url("admin/services/vpn/api_video_remove")%>'
+};
+
+function videoPostForm(url, data) {
+    var body = Object.keys(data).map(function(k) {
+        return encodeURIComponent(k) + "=" + encodeURIComponent(data[k]);
+    }).join("&");
+    return fetch(url, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: body
+    }).then(function(r) { return r.json(); });
+}
+
+function videoRenderStatus(s) {
+    document.getElementById("video-toggle").checked = !!s.enabled;
+    document.getElementById("video-remote-count").textContent = s.remote_count;
+    document.getElementById("video-local-count").textContent = s.local_count;
+    document.getElementById("video-set-count").textContent = s.set_count;
+    document.getElementById("video-last-refresh").textContent = s.last_refresh
+        ? new Date(s.last_refresh * 1000).toLocaleString()
+        : vpnData.t.video_status_never;
+
+    var ul = document.getElementById("video-local-list");
+    ul.innerHTML = "";
+    (s.local_list || []).forEach(function(d) {
+        var li = document.createElement("li");
+        li.style.padding = "4px 0";
+        var label = document.createElement("span");
+        label.textContent = d;
+        label.style.fontFamily = "monospace";
+        label.style.marginRight = "8px";
+        var btn = document.createElement("input");
+        btn.type = "button";
+        btn.className = "cbi-button cbi-button-remove";
+        btn.value = vpnData.t.video_local_remove;
+        btn.onclick = function() {
+            videoPostForm(videoRPC.remove, { domain: d }).then(function(r) {
+                if (r.success) videoLoadStatus();
+                else alert(r.message || "remove failed");
+            });
+        };
+        li.appendChild(label);
+        li.appendChild(btn);
+        ul.appendChild(li);
+    });
+}
+
+function videoLoadStatus() {
+    fetch(videoRPC.status, { credentials: "same-origin" })
+        .then(function(r) { return r.json(); })
+        .then(videoRenderStatus)
+        .catch(function() { /* transient errors ignored */ });
+}
+
+function videoToggle(enabled) {
+    if (uiBusy) {
+        // Snap checkbox back to its prior state — user clicked while another
+        // op was in flight. The status reload at op-end will repaint it.
+        var cb = document.getElementById('video-toggle');
+        if (cb) cb.checked = !enabled;
+        return;
+    }
+    uiBusy = true;
+    setBusyOverlay(true, vpnData.t.busy_processing);
+    var release = function() {
+        uiBusy = false;
+        setBusyOverlay(false);
+        videoLoadStatus();
+    };
+    videoPostForm(videoRPC.toggle, { enabled: enabled ? "1" : "0" })
+        .then(function(r) {
+            if (r && r.busy) busyAlert(r);
+        })
+        .finally(release);
+}
+
+function videoRefresh() {
+    var btn = document.getElementById("video-refresh-btn");
+    btn.disabled = true;
+    var orig = btn.value;
+    btn.value = vpnData.t.detecting;
+    videoPostForm(videoRPC.refresh, {}).then(function(r) {
+        btn.disabled = false;
+        btn.value = orig;
+        alert(r.success ? vpnData.t.video_refresh_success : (r.message || vpnData.t.video_refresh_fail));
+        videoLoadStatus();
+    });
+}
+
+function videoAdd() {
+    var input = document.getElementById("video-add-input");
+    var d = input.value.trim().toLowerCase();
+    if (!d) return;
+    videoPostForm(videoRPC.add, { domain: d }).then(function(r) {
+        if (r.success) { input.value = ""; videoLoadStatus(); }
+        else alert(r.message || "add failed");
+    });
+}
+</script>
+
+<%+footer%>

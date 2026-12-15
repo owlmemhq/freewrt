@@ -1,0 +1,135 @@
+#!/bin/sh /etc/rc.common
+# EasyTier mesh: easytier-core (also serves as an EasyTier exit node).
+# Mesh settings come only from the `freewrt-provider mesh` JSON (resolved
+# and stored by freewrt-rmesh); if the provider prints nothing (mesh off),
+# nothing starts. Only the resolve exit code matters here.
+#
+# procd_open_instance/procd_close_instance only reach procd when wrapped in
+# procd_open_service/procd_close_service. rc.common's start() action does
+# that wrapping automatically (USE_PROCD=1), but calling them from a custom
+# function outside start_service() just builds a JSON blob that is never
+# sent -- a complete no-op. So a new EasyTier secret takes effect by
+# re-running start and letting procd diff instances: only changed
+# (env/command) or new instances are started/stopped, unchanged ones are
+# left alone (freewrt-rmesh's reconcile_via_init() is exactly
+# `/etc/init.d/freewrt-rmesh start`).
+START=96
+STOP=9
+USE_PROCD=1
+RUN=/var/run/freewrt-rmesh
+
+open_easytier_instance() {  # $1=ipv4 $2=secret $3=peers (space-separated, deliberately unquoted so it splits into --peers args) $4=exit $5=profile $6=secure $7=network_name
+    procd_open_instance easytier
+    # Do not enable EasyTier's bind-to-physical-interface option: it would
+    # also bind the main tunnel's tun0, sending mesh traffic into the tunnel
+    # (measured looping against a residential exit in return-home mode).
+    # Mesh traffic instead gets mark 0x200 by freewrt-rmesh's mark_out chain
+    # (by cgroup) and leaves via WAN.
+    # shellcheck disable=SC2086  # $3 must word-split into easytier-core args here
+    # Exit node order is written by freewrt-exitsel to $RUN/exit-nodes
+    # (space-separated, first entry is the current exit); EasyTier uses the
+    # first reachable one. Empty or missing file: no --exit-nodes (not an
+    # exit client). One comma-separated argument.
+    local exitnodes="" exitflag="" liteflag=""
+    # exit=true from the provider: act as an EasyTier exit node (private-network blocking: see exit_guard in freewrt-rmesh)
+    [ "$4" = "true" ] && exitflag="--enable-exit-node"
+    # Lite profile ($5=profile, chosen by the provider per device CPU):
+    # relay only, no hole punching, never an exit node. Measured on a
+    # single-core MIPS router with 128 MB RAM: full p2p hole punching
+    # against dozens of peers pushed load from 2.5 to 4.4 with zero peers
+    # connected after 90 s and starved other processes; CPU, not memory,
+    # is the bottleneck. Lite keeps the "main tunnel down, still reachable
+    # via mesh" path while dropping the expensive parts (hole punching and
+    # serving as someone else's exit).
+    if [ "$5" = lite ]; then
+        liteflag="--disable-p2p true --disable-udp-hole-punching true"
+        exitflag=""
+    fi
+    [ -s "$RUN/exit-nodes" ] && exitnodes="--exit-nodes $(tr -s ' \n' ',' < "$RUN/exit-nodes" | sed 's/^,//; s/,$//')"
+    # shellcheck disable=SC2086  # $exitnodes vanishes when empty, else is two args: --exit-nodes a,b
+    procd_set_param command /usr/bin/easytier-core --latency-first $exitnodes $exitflag $liteflag --dev-name et-mesh \
+        --listeners tcp://0.0.0.0:21480 udp://0.0.0.0:21480 tcp://[::]:21480 udp://[::]:21480 \
+        --rpc-portal 127.0.0.1:15889 --console-log-level warn --peers $3
+    # The secret reaches easytier via procd env, not its own command line,
+    # so `ps`/cmdline do not show it. Caveat: procd_set_param arguments are
+    # assembled by /lib/functions/procd.sh into a JSON blob sent with
+    # `ubus call service set '<blob>'`, so the secret briefly appears in the
+    # ubus process's own argv. That is inherent to the standard procd/ubus
+    # shell integration; avoiding it would mean hand-building the ubus JSON
+    # over stdin instead of using the procd_* helpers. Known and accepted.
+    # /16: same mesh subnet as the nodes, so the kernel routes the mesh
+    # prefix to et-mesh; with /24 (EasyTier default) packets to nodes fall
+    # into 0.0.0.0/1 dev tun0 (measured on hardware).
+    # $6=true: enable EasyTier secure mode (decided by freewrt-rmesh secure).
+    # The network name comes from the provider mesh JSON, never hardcoded.
+    if [ "$6" = true ]; then
+        procd_set_param env ET_NETWORK_NAME="$7" ET_NETWORK_SECRET="$2" ET_IPV4="${1%%/*}/16" ET_SECURE_MODE=true
+    else
+        procd_set_param env ET_NETWORK_NAME="$7" ET_NETWORK_SECRET="$2" ET_IPV4="${1%%/*}/16"
+    fi
+    procd_set_param respawn 5 5 0
+    procd_set_param stderr 1
+    procd_close_instance
+}
+
+start_service() {
+    # Runtime files under $RUN may contain the secret; umask 077 makes them
+    # 0600 at creation, no per-file chmod needed.
+    umask 077
+    # The profile comes from the provider (mesh JSON profile extension
+    # field: full/lite); locally we only check the binary exists. Weak
+    # devices run lite: still join the mesh and can borrow exits, just
+    # never serve as one. /etc/freewrt_class is left for the LuCI
+    # auto-region switch, not used as a gate here.
+    [ -x /usr/bin/easytier-core ] || return 0
+    # Retries live outside start_service: freewrt-daemon calls
+    # `freewrt-rmesh tick` every beat, which re-resolves every 300 s and
+    # reconciles the easytier instance in once a secret appears. Without
+    # that, a resolve failure at boot (provider not configured yet) would
+    # leave the mesh down until someone intervenes. Leftover loop instances
+    # from older firmware are removed by freewrt-daemon.
+    if ! /usr/sbin/freewrt-rmesh resolve; then
+        /usr/sbin/freewrt-rmesh v6 off
+        /usr/sbin/freewrt-rmesh hop off
+        return 0
+    fi
+    /usr/sbin/freewrt-rmesh v6 on
+    /usr/sbin/freewrt-rmesh hop on
+    /usr/sbin/freewrt-rmesh fw >/dev/null
+
+    local ip sec peers exit_on profile secure key netname
+    ip=$(/usr/sbin/freewrt-rmesh field 'ipv4')
+    sec=$(/usr/sbin/freewrt-rmesh field 'secret')
+    peers=$(/usr/sbin/freewrt-rmesh peers)
+    exit_on=$(/usr/sbin/freewrt-rmesh field 'exit')
+    netname=$(/usr/sbin/freewrt-rmesh field 'network_name')
+    # No profile from the provider: default to full
+    profile=$(/usr/sbin/freewrt-rmesh field 'profile')
+    [ "$profile" = lite ] || profile=full
+    secure=$(/usr/sbin/freewrt-rmesh secure)
+
+    # Never pass a bare --peers to easytier-core when peers is empty (no
+    # peers means no mesh anyway, and a bare --peers likely breaks its
+    # argument parsing). Skip declaring the instance; a later resolve with
+    # non-empty peers reconciles it in via the secret-hash change path
+    # (known limitation: a peers-only change does not trigger a restart).
+    if [ -n "$peers" ] && [ -n "$netname" ]; then
+        open_easytier_instance "$ip" "$sec" "$peers" "$exit_on" "$profile" "$secure" "$netname"
+        # Same algorithm as freewrt-rmesh's restart_key_of + secret_hash_of
+        # (an extra newline here once made every first tick after boot
+        # reconcile pointlessly).
+        key="$sec"; [ "$secure" = true ] && key="$sec secure"
+        printf '%s' "$key" | sha256sum 2>/dev/null | cut -d' ' -f1 > "$RUN/secret.sha.tmp" 2>/dev/null \
+            && mv -f "$RUN/secret.sha.tmp" "$RUN/secret.sha" 2>/dev/null
+    fi
+
+}
+
+stop_service() {
+    umask 077
+    # On stop, ifdown wan6 as well, not just delete its uci config --
+    # otherwise the interface object lingers in the network stack with no
+    # config source.
+    /usr/sbin/freewrt-rmesh v6 off
+    /usr/sbin/freewrt-rmesh hop off
+}

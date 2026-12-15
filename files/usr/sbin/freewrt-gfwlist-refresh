@@ -1,0 +1,82 @@
+#!/bin/sh
+# Fetch the latest gfwlist domain list, atomically replace the local
+# copy, and trigger a DNS re-render.
+#
+# Sources come from UCI freewrt.lists.gfwlist_url (space-separated,
+# tried in order); unset means the public gfwlist/gfwlist upstream
+# (AutoProxy rules, base64). Plain one-domain-per-line mirrors are also
+# accepted. A failed or implausible fetch keeps the existing list (the
+# copy baked into the firmware); it is never cleared.
+#
+# Consumer: freewrt-vpn's render_gfwlist() renders these domains as
+#   server=/<domain>/<tunnel DNS>
+# for dnsmasq in forward mode. The default upstream stays the WAN DNS,
+# so domestic domains resolve to domestic IPs.
+set -u
+DEFAULT_URLS="https://raw.githubusercontent.com/gfwlist/gfwlist/master/gfwlist.txt"
+URLS="${FREEWRT_GFWLIST_URLS:-$(uci -q get freewrt.lists.gfwlist_url 2>/dev/null)}"
+[ -n "$URLS" ] || URLS="$DEFAULT_URLS"
+TMP="${FREEWRT_GFWLIST_TMP:-/tmp/gfwlist.new}"
+DST="${FREEWRT_GFWLIST_DST:-/etc/freewrt/gfwlist.txt}"
+log() { logger -t freewrt-gfwlist "$*"; }
+
+# Convert the downloaded content to one domain per line in $2.
+# Two input forms are accepted:
+#   1. gfwlist/gfwlist upstream: base64 AutoProxy rules. Only domain
+#      rules (||domain, |http://domain, .domain, bare domain) are kept;
+#      @@ exceptions, /regex/ rules and dot-less keywords are dropped,
+#      because dnsmasq server=/domain/ only takes domains.
+#   2. Plain-text mirror: one domain per line, # comments and blanks
+#      ignored.
+convert() {
+    local src="$1" out="$2" rules="$2.rules"
+    if base64 -d "$src" > "$rules" 2>/dev/null && grep -q '^\[AutoProxy' "$rules"; then
+        sed -e 's/\r$//' "$rules" \
+            | grep -vE '^[[:space:]]*(!|\[|$)' \
+            | grep -vE '^(@@|/)' \
+            | sed -E 's/^\|\|//; s/^\|https?:\/\///; s/^\|//; s/^\.//' \
+            | sed -E 's|[/^].*$||; s/\*//g' \
+            | tr 'A-Z' 'a-z' \
+            | grep -E '^[a-z0-9][a-z0-9.-]*\.[a-z]{2,}$' \
+            | sort -u > "$out"
+    else
+        sed -e 's/#.*$//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "$src" \
+            | tr 'A-Z' 'a-z' \
+            | grep -E '^[a-z0-9][a-z0-9.-]*$' \
+            | sort -u > "$out"
+    fi
+    rm -f "$rules"
+}
+
+# Sanity gate: a healthy list has 4000+ entries. Fewer than 1000 means
+# an error page or a truncated download; accepting it would send many
+# blocked domains to the WAN DNS for poisoned answers. Skip the update.
+n=0; got=""
+for URL in $URLS; do
+    rm -f "$TMP" "$TMP.domains"
+    wget -q -O "$TMP" --timeout=30 "$URL" || { log "拉取失败（$URL）"; continue; }
+    [ -s "$TMP" ] || { log "拉到空文件（$URL）"; continue; }
+    convert "$TMP" "$TMP.domains"
+    n=$(wc -l < "$TMP.domains")
+    [ "$n" -ge 1000 ] || { log "只有 $n 条合法域名（低于 1000 的下限），不用这份（$URL）"; continue; }
+    got=$URL; break
+done
+if [ -z "$got" ]; then
+    log "各个来源都没取到合格的清单，保留现有清单"
+    rm -f "$TMP" "$TMP.domains"
+    exit 1
+fi
+
+if [ -r "$DST" ] && cmp -s "$DST" "$TMP.domains"; then
+    log "无变化（$n 条）"
+    rm -f "$TMP" "$TMP.domains"
+    exit 0
+fi
+
+mv "$TMP.domains" "$DST"
+rm -f "$TMP"
+log "已更新：$n 条域名（来自 $got）"
+
+# Re-render the dnsmasq fragment. dnsfix bypasses start_service and
+# does not touch the tunnel itself.
+/etc/init.d/freewrt-vpn dnsfix >/dev/null 2>&1 || true

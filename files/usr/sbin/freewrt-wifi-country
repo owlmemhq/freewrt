@@ -1,0 +1,83 @@
+#!/bin/sh
+# Sync the detected location to the wireless country code. Called by
+# freewrt-vpn's procd interface trigger (interface.*.up wan) every time the
+# WAN comes up, not at boot. No hotplug file: the component channel only
+# updates /usr/sbin/freewrt-* and /etc/init.d/freewrt-*, so a hotplug file
+# could only ship with the firmware.
+#
+# Why: stock firmware leaves the wireless country empty and the kernel
+# falls back to `00` (world regulatory domain), the most conservative
+# setting. Measured on one GL-MT3000:
+#
+#             00 domain    CA
+#   2.4G      20 dBm       22 dBm
+#   5G ch36   20 dBm       23 dBm
+#   5G ch149  20 dBm,      26 dBm
+#             no IR
+#
+# `no IR` (no Initial Radiation) means the router may not transmit first on
+# that channel, which makes the whole UNII-3 high band (149/153/157/161/165)
+# unusable -- usually much cleaner spectrum than 36-48. The loss is a whole
+# band, not just a few dBm.
+#
+# Rules: re-detect the location on every WAN up.
+#   not detected      -> leave wireless config alone (keep current, even
+#                        if empty)
+#   detected, differs -> overwrite (including a value set by hand in LuCI;
+#                        detection wins)
+#   detected, same    -> do nothing
+# The earlier version (run once at boot, detect only without cache, respect
+# manual settings) stuck at 00 until the next reboot whenever the WAN was
+# not up yet on first boot, so this now follows the WAN.
+#
+# The location must come from freewrt-detect: while the tunnel is up it only
+# uses the DNS method that leaves via WAN and gives up on failure, so the
+# exit node's country is never written into the regulatory domain.
+
+set -u
+NAME=freewrt-wifi-country
+CC_FILE=/etc/freewrt/country-ips/current_country
+log() { logger -t "$NAME" "$*"; }
+
+# Do not use tr -d '[:space:]' or tr '[:lower:]' '[:upper:]': BusyBox tr does
+# not support POSIX character classes and treats the brackets as a literal
+# character set, so '[:space:]' contains 'c' and 'a' and reading "ca" yields
+# an empty string -- no error, just silently "no location detected". Use tr
+# ranges (a-z / A-Z) and tr -d ' \t\n\r' instead; BusyBox supports both.
+read_cc() {
+    cat "$CC_FILE" 2>/dev/null | tr -d ' \t\n\r' | tr 'a-z' 'A-Z'
+}
+
+# Detect fresh every time: on failure freewrt-detect does not rewrite
+# CC_FILE, but that is the old value, so trust its exit code instead.
+if ! /usr/sbin/freewrt-detect auto >/dev/null 2>&1; then
+    log "本次未探测到所在地，不动无线配置"
+    exit 0
+fi
+CC=$(read_cc)
+
+# Allowlist: this value goes into uci and the kernel regulatory subsystem.
+# Accept exactly two uppercase letters; 00 (the world domain we are
+# escaping) and anything else is rejected.
+case "$CC" in
+    [A-Z][A-Z]) ;;
+    *) log "探测结果无效（'${CC:-空}'），不动无线配置"; exit 0 ;;
+esac
+[ "$CC" = "00" ] && { log "探测结果是 00，不动"; exit 0; }
+
+changed=0
+for radio in $(uci show wireless 2>/dev/null | sed -n 's/^wireless\.\(radio[0-9]*\)=wifi-device$/\1/p'); do
+    cur=$(uci -q get "wireless.$radio.country" || echo "")
+    [ "$cur" = "$CC" ] && continue          # already correct
+    log "$radio: ${cur:-未设} → $CC"
+    uci set "wireless.$radio.country=$CC"
+    changed=1
+done
+
+[ "$changed" = 1 ] || exit 0
+
+uci commit wireless
+# reload, not restart: reload does not kick connected clients, and a
+# country change only takes effect on wireless reload anyway.
+wifi reload >/dev/null 2>&1 &
+log "已应用 country=$CC，等待无线重载生效"

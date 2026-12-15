@@ -1,0 +1,26 @@
+#!/bin/sh /etc/rc.common
+# freewrt-video — video_direct feature init.d (runs enable on boot)
+
+START=91
+USE_PROCD=1
+NAME=freewrt-video
+
+start_service() {
+    # Post-sysupgrade safety: if the kernel has no freewrt_video set (because
+    # /etc/nftables.d/freewrt-split.nft was preserved from a pre-v2 build),
+    # trigger freewrt-vpn-routing to rewrite the ruleset so the set is declared.
+    # freewrt-vpn-routing's fast path now requires both sets present, so this
+    # call will take the full rewrite path when freewrt_video is missing.
+    if ! nft list set inet fw4 freewrt_video >/dev/null 2>&1; then
+        /usr/sbin/freewrt-vpn-routing enable >/dev/null 2>&1 || true
+    fi
+    /usr/sbin/freewrt-video-domains enable 2>/dev/null || true
+}
+
+stop_service() {
+    /usr/sbin/freewrt-video-domains disable 2>/dev/null || true
+}
+
+reload_service() {
+    /usr/sbin/freewrt-video-domains enable 2>/dev/null || true
+}

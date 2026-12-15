@@ -1,0 +1,319 @@
+#!/bin/sh
+# Auto-detect user's real public IP and country via public services.
+# Must be called BEFORE VPN connects to get accurate local IP.
+# Service lists are configurable in UCI (space-separated, tried in order):
+#   freewrt.lists.detect_ip_urls       what-is-my-IP, plain-text IPv4 reply
+#   freewrt.lists.detect_country_urls  country lookup, %s = IP, JSON reply
+# Defaults below are public services with fallbacks; nothing is reported
+# to any operator server.
+
+CONF_DIR="/etc/freewrt/country-ips"
+DETECT_LOG="/var/log/freewrt-detect.log"
+
+log() {
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1" >> "$DETECT_LOG"
+}
+
+get_wan_device() {
+    ip route | grep "^default" | grep -v tun0 | head -1 | awk '{print $5}'
+}
+
+get_wan_gateway() {
+    ip route | grep "^default" | grep -v tun0 | head -1 | awk '{print $3}'
+}
+
+get_public_ip() {
+    local ip=""
+    local wan_gw=$(get_wan_gateway)
+    local wan_dev=$(get_wan_device)
+    local vpn_active=0
+
+    ip link show tun0 >/dev/null 2>&1 && vpn_active=1
+
+    if [ "$vpn_active" = "1" ] && [ -n "$wan_gw" ] && [ -n "$wan_dev" ]; then
+        # VPN active: use DNS-based IP detection (bypasses VPN routing)
+        # OpenDNS resolver returns your public IP via special DNS query
+        # Route DNS query directly via WAN
+        ip route add 208.67.222.222/32 via "$wan_gw" dev "$wan_dev" 2>/dev/null
+        ip=$(nslookup myip.opendns.com 208.67.222.222 2>/dev/null | grep "Address:" | tail -1 | awk '{print $2}' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$')
+        ip route del 208.67.222.222/32 via "$wan_gw" dev "$wan_dev" 2>/dev/null
+
+        # Fallback: Google DNS method
+        case "$ip" in 208.67.222.222|216.239.32.10) log "detected IP equals the resolver itself ($ip) — parse failure, discarding"; ip="";; esac
+        if [ -z "$ip" ]; then
+            ip route add 216.239.32.10/32 via "$wan_gw" dev "$wan_dev" 2>/dev/null
+            # Take only the answer inside text = "...". Grepping the first
+            # IPv4 used to match the "Server: 216.239.32.10" line, mistaking
+            # the Google resolver for our public IP: country became "us",
+            # the whole US range was treated as domestic/direct, and
+            # blocked sites went direct and failed.
+            ip=$(nslookup -type=TXT o-o.myaddr.l.google.com 216.239.32.10 2>/dev/null | sed -n 's/.*text = "\([0-9.]*\)".*/\1/p' | head -1)
+            ip route del 216.239.32.10/32 via "$wan_gw" dev "$wan_dev" 2>/dev/null
+            case "$ip" in 208.67.222.222|216.239.32.10) log "detected IP equals the resolver itself ($ip) — discarding"; ip="";; esac
+        fi
+    fi
+
+    # Tunnel up but DNS-based detection got nothing: stop here. Do NOT
+    # fall back to HTTP, which would ride the tunnel and return the exit
+    # node's IP/country. That result feeds the Wi-Fi regulatory domain
+    # (freewrt-wifi-country), so a wrong country is both non-compliant
+    # and gives the wrong channel table. Better to retry next time.
+    if [ "$vpn_active" = "1" ] && [ -z "$ip" ]; then
+        log "VPN active and DNS-based IP detection failed; refusing HTTP fallback via tunnel"
+        echo ""
+        return
+    fi
+
+    # No VPN: use HTTP
+    if [ -z "$ip" ]; then
+        local ip_urls="${FREEWRT_DETECT_IP_URLS:-$(uci -q get freewrt.lists.detect_ip_urls 2>/dev/null)}"
+        [ -n "$ip_urls" ] || ip_urls="https://api.ipify.org https://icanhazip.com https://checkip.amazonaws.com"
+        for url in $ip_urls; do
+            # -4: we want the WAN IPv4 address (dual-stack services such as
+            # icanhazip would answer with a v6 address, rejected below)
+            ip=$(wget -4 -q -O- --timeout=5 "$url" 2>/dev/null)
+            ip=$(echo "$ip" | tr -d '\n\r ' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$')
+            if [ -n "$ip" ]; then
+                break
+            fi
+        done
+    fi
+
+    echo "$ip"
+}
+
+get_country_by_ip() {
+    local ip=$1
+    local country=""
+    
+    local country_urls="${FREEWRT_DETECT_COUNTRY_URLS:-$(uci -q get freewrt.lists.detect_country_urls 2>/dev/null)}"
+    [ -n "$country_urls" ] || country_urls="http://ip-api.com/json/%s?fields=countryCode,country https://ipinfo.io/%s/json"
+    for tmpl in $country_urls; do
+        local url=$(printf "$tmpl" "$ip")
+        
+        local response=$(wget -4 -q -O- --timeout=5 "$url" 2>/dev/null || curl -4 -s --max-time 5 "$url" 2>/dev/null)
+        if [ -n "$response" ]; then
+            # JSON whitespace tolerance: ipinfo.io ships pretty-printed JSON
+            # ("country": "CN"), ip-api.com ships compact ("countryCode":"CN").
+            # The old `grep -o '"country":"[^"]*"' | cut -d'"' -f4` chain only
+            # matched the compact form, so the ipinfo fallback silently failed
+            # whenever ip-api was unreachable (e.g. blocked from CN routers).
+            country=$(echo "$response" | sed -n 's/.*"country_code"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
+            [ -z "$country" ] && country=$(echo "$response" | sed -n 's/.*"countryCode"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
+            if [ -z "$country" ]; then
+                local maybe=$(echo "$response" | sed -n 's/.*"country"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
+                [ -n "$maybe" ] && [ ${#maybe} -eq 2 ] && country="$maybe"
+            fi
+
+            if [ -n "$country" ] && [ ${#country} -eq 2 ]; then
+                break
+            fi
+        fi
+    done
+    
+    echo "$country"
+}
+
+map_country_code() {
+    # Do not use tr '[:lower:]' '[:upper:]': BusyBox tr does not know
+    # character classes and maps the literal characters instead
+    # ([ : l o w e r -> [ : u p p e r, so l->u, o->p, w->p). That turned
+    # "no" (Norway) into NP, matching the NP|NPL branch below (Nepal),
+    # and nl/ro/pl into NU/RP/PU, matching nothing. Use ranges.
+    local code=$(echo "$1" | tr 'a-z' 'A-Z')
+    
+    case "$code" in
+        CN|CN) echo "cn" ;;
+        JP|JP) echo "jp" ;;
+        US|USA) echo "us" ;;
+        KR|KOR) echo "kr" ;;
+        HK|HKG) echo "hk" ;;
+        TW|TWN) echo "tw" ;;
+        SG|SGP) echo "sg" ;;
+        MY|MYS) echo "my" ;;
+        TH|THA) echo "th" ;;
+        VN|VNM) echo "vn" ;;
+        ID|IDN) echo "id" ;;
+        PH|PHL) echo "ph" ;;
+        IN|IND) echo "in" ;;
+        PK|PAK) echo "pk" ;;
+        BD|BGD) echo "bd" ;;
+        AE|ARE) echo "ae" ;;
+        SA|SAU) echo "sa" ;;
+        TR|TUR) echo "tr" ;;
+        RU|RUS) echo "ru" ;;
+        UA|UKR) echo "ua" ;;
+        KZ|KAZ) echo "kz" ;;
+        MM|MMR) echo "mm" ;;
+        KH|KHM) echo "kh" ;;
+        LA|LAO) echo "la" ;;
+        NP|NPL) echo "np" ;;
+        BT|BTN) echo "bt" ;;
+        DE|DE) echo "de" ;;
+        GB|UK|GBR) echo "gb" ;;
+        FR|FRA) echo "fr" ;;
+        NL|NLD) echo "nl" ;;
+        AU|AUS) echo "au" ;;
+        CA|CAN) echo "ca" ;;
+        BR|BRA) echo "br" ;;
+        MX|MEX) echo "mx" ;;
+        AR|ARG) echo "ar" ;;
+        CL|CHL) echo "cl" ;;
+        CO|COL) echo "co" ;;
+        IT|ITA) echo "it" ;;
+        ES|ESP) echo "es" ;;
+        PL|POL) echo "pl" ;;
+        SE|SWE) echo "se" ;;
+        NO|NOR) echo "no" ;;
+        FI|FIN) echo "fi" ;;
+        DK|DNK) echo "dk" ;;
+        CZ|CZE) echo "cz" ;;
+        AT|AUT) echo "at" ;;
+        CH|CHE) echo "ch" ;;
+        IE|IRL) echo "ie" ;;
+        PT|PRT) echo "pt" ;;
+        BE|BEL) echo "be" ;;
+        GR|GRC) echo "gr" ;;
+        HU|HUN) echo "hu" ;;
+        RO|ROU) echo "ro" ;;
+        BG|BGR) echo "bg" ;;
+        HR|HRV) echo "hr" ;;
+        SK|SVK) echo "sk" ;;
+        *) echo "$code" ;;
+    esac
+}
+
+auto_detect() {
+    mkdir -p "$CONF_DIR"
+    
+    local real_ip=$(get_public_ip)
+    
+    if [ -z "$real_ip" ]; then
+        log "Failed to detect public IP"
+        echo "{\"success\": false, \"error\": \"Failed to detect public IP\"}"
+        return 1
+    fi
+    
+    log "Detected public IP: $real_ip"
+    
+    local country_code=$(get_country_by_ip "$real_ip")
+    
+    if [ -z "$country_code" ]; then
+        log "Failed to detect country for IP: $real_ip"
+        echo "{\"success\": false, \"error\": \"Failed to detect country\", \"ip\": \"$real_ip\"}"
+        return 1
+    fi
+    
+    local country=$(map_country_code "$country_code")
+    
+    log "Detected country: $country ($country_code) from IP: $real_ip"
+    
+    echo "$country" > "$CONF_DIR/current_country"
+    echo "$real_ip" > "$CONF_DIR/detected_ip"
+    echo "$(date '+%Y-%m-%d %H:%M:%S')" > "$CONF_DIR/detect_time"
+    
+    /usr/sbin/freewrt-country-ips update "$country" 2>/dev/null
+    
+    local ip_count=$(/usr/sbin/freewrt-country-ips count "$country" 2>/dev/null || echo "0")
+    
+    echo "{\"success\": true, \"ip\": \"$real_ip\", \"country_code\": \"$country_code\", \"country\": \"$country\", \"ip_count\": $ip_count}"
+}
+
+get_detected_info() {
+    mkdir -p "$CONF_DIR"
+    
+    local country=$(cat "$CONF_DIR/current_country" 2>/dev/null || echo "")
+    local detected_ip=$(cat "$CONF_DIR/detected_ip" 2>/dev/null || echo "")
+    local detect_time=$(cat "$CONF_DIR/detect_time" 2>/dev/null || echo "")
+    local ip_count=$(/usr/sbin/freewrt-country-ips count "$country" 2>/dev/null || echo "0")
+    
+    if [ -z "$country" ]; then
+        echo "{\"detected\": false}"
+    else
+        echo "{\"detected\": true, \"ip\": \"$detected_ip\", \"country\": \"$country\", \"detect_time\": \"$detect_time\", \"ip_count\": $ip_count}"
+    fi
+}
+
+get_country_name() {
+    local code=$1
+    case "$code" in
+        cn) echo "China" ;;
+        jp) echo "Japan" ;;
+        us) echo "United States" ;;
+        kr) echo "South Korea" ;;
+        hk) echo "Hong Kong" ;;
+        tw) echo "Taiwan" ;;
+        sg) echo "Singapore" ;;
+        my) echo "Malaysia" ;;
+        th) echo "Thailand" ;;
+        vn) echo "Vietnam" ;;
+        id) echo "Indonesia" ;;
+        ph) echo "Philippines" ;;
+        in) echo "India" ;;
+        pk) echo "Pakistan" ;;
+        bd) echo "Bangladesh" ;;
+        ae) echo "UAE" ;;
+        sa) echo "Saudi Arabia" ;;
+        tr) echo "Turkey" ;;
+        ru) echo "Russia" ;;
+        de) echo "Germany" ;;
+        gb) echo "United Kingdom" ;;
+        fr) echo "France" ;;
+        nl) echo "Netherlands" ;;
+        au) echo "Australia" ;;
+        ca) echo "Canada" ;;
+        br) echo "Brazil" ;;
+        *) echo "$code" ;;
+    esac
+}
+
+get_country_flag() {
+    local code=$1
+    case "$code" in
+        cn) echo "🇨🇳" ;;
+        jp) echo "🇯🇵" ;;
+        us) echo "🇺🇸" ;;
+        kr) echo "🇰🇷" ;;
+        hk) echo "🇭🇰" ;;
+        tw) echo "🇹🇼" ;;
+        sg) echo "🇸🇬" ;;
+        my) echo "🇲🇾" ;;
+        th) echo "🇹🇭" ;;
+        vn) echo "🇻🇳" ;;
+        id) echo "🇮🇩" ;;
+        ph) echo "🇵🇭" ;;
+        in) echo "🇮🇳" ;;
+        pk) echo "🇵🇰" ;;
+        bd) echo "🇧🇩" ;;
+        ae) echo "🇦🇪" ;;
+        sa) echo "🇸🇦" ;;
+        tr) echo "🇹🇷" ;;
+        ru) echo "🇷🇺" ;;
+        de) echo "🇩🇪" ;;
+        gb) echo "🇬🇧" ;;
+        fr) echo "🇫🇷" ;;
+        nl) echo "🇳🇱" ;;
+        au) echo "🇦🇺" ;;
+        ca) echo "🇨🇦" ;;
+        br) echo "🇧🇷" ;;
+        *) echo "🌐" ;;
+    esac
+}
+
+case "$1" in
+    detect|auto)
+        auto_detect
+        ;;
+    info)
+        get_detected_info
+        ;;
+    country-name)
+        get_country_name "$2"
+        ;;
+    country-flag)
+        get_country_flag "$2"
+        ;;
+    *)
+        echo "Usage: $0 {detect|info|country-name|country-flag} [country_code]"
+        ;;
+esac

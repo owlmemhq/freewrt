@@ -1,0 +1,13 @@
+#!/bin/sh
+# OpenVPN route-up hook: reinstall the tunnel default routes on every (re)connect.
+# Measured on a test router: after OpenVPN reconnected by itself (ping-restart), the 0.0.0.0/1 and 128.0.0.0/1
+# dev tun0 routes installed at freewrt-vpn start were gone and nobody restored them — the LAN silently fell back to direct.
+# A dev route needs no gateway; replace is idempotent and does not clash with the pair freewrt-vpn installs at start.
+# OpenVPN passes the tunnel interface name in $dev. Always return 0 — a failing hook makes OpenVPN disconnect and reconnect.
+[ -n "$dev" ] || exit 0
+ip route replace 0.0.0.0/1 dev "$dev" 2>/dev/null
+ip route replace 128.0.0.0/1 dev "$dev" 2>/dev/null
+logger -t freewrt-vpn "OpenVPN 连上（route-up）：隧道默认路由已装到 $dev"
+# Account-tier rate limiting is provider business (the core knows no accounts): providers install it from tick.d;
+# this hook only owns the tunnel default routes.
+exit 0

@@ -1,0 +1,25 @@
+#!/bin/sh
+# Test stub: a minimal uci. Stores "key=value" lines in $UCI_STORE (the key is the full uci path; @zone[1] and the like are stored literally).
+# Supports get / set / delete (with child keys) / add_list / commit (logged to $UCI_LOG).
+S="${UCI_STORE:?}"; touch "$S"
+[ "$1" = -q ] && shift
+cmd="$1"; arg="${2:-}"
+case "$cmd" in
+    get)
+        awk -v k="$arg" 'index($0, k "=") == 1 { print substr($0, length(k) + 2); f = 1 } END { exit !f }' "$S" ;;
+    set)
+        k="${arg%%=*}"; v="${arg#*=}"
+        awk -v k="$k" 'index($0, k "=") != 1' "$S" > "$S.tmp"; echo "$k=$v" >> "$S.tmp"; mv "$S.tmp" "$S"
+        echo "set $k=$v" >> "${UCI_LOG:-/dev/null}" ;;
+    delete)
+        awk -v k="$arg" 'index($0, k "=") != 1 && index($0, k ".") != 1' "$S" > "$S.tmp"; mv "$S.tmp" "$S"
+        echo "delete $arg" >> "${UCI_LOG:-/dev/null}" ;;
+    add_list)
+        k="${arg%%=*}"; v="${arg#*=}"
+        old=$(awk -v k="$k" 'index($0, k "=") == 1 { print substr($0, length(k) + 2) }' "$S")
+        awk -v k="$k" 'index($0, k "=") != 1' "$S" > "$S.tmp"; echo "$k=${old:+$old }$v" >> "$S.tmp"; mv "$S.tmp" "$S"
+        echo "add_list $k=$v" >> "${UCI_LOG:-/dev/null}" ;;
+    commit)
+        echo "commit $arg" >> "${UCI_LOG:-/dev/null}" ;;
+    *) exit 1 ;;
+esac

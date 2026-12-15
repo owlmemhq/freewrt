@@ -1,0 +1,626 @@
+# Supported devices (OpenWrt 25.12.5). A device is listed only if it can run the
+# full feature set: OpenVPN tunnel, EasyTier mesh, and acting as a mesh exit.
+# Bar: RAM >= 100 MB, flash >= 25 MB (eMMC/SD recorded as emmc/sd, GB-class,
+# always passes). Routers, APs and single-board computers; software-router
+# platforms are listed by platform at the end. Devices whose specs cannot be
+# verified, or with no flash (network boot), are not listed.
+# Source data: OpenWrt's .overview.json and hardware table (toh.json).
+# profile_id	target/subtarget	vendor	model	ram_mb	flash_mb	type
+8dev_carambola3	ath79/generic	8devices	Carambola3	128	32	Single Board Computer
+8dev_habanero-dvk	ipq40xx/generic	8devices	Habanero DVK	512	32	WiFi Router
+8devices_mango-dvk	qualcommax/ipq60xx	8devices	Mango-DVK	512	32	Single Board Computer
+8dev_rambutan	ath79/nand	8devices	Rambutan	128	128	Single Board Computer
+abt_asr3000	mediatek/filogic	ABT	ASR3000	256	128	WiFi Router
+acelink_ew-7886cax	mediatek/filogic	Acelink	EW-7886CAX	512	256	WiFi AP
+acer_predator-w6x-ubootmod	mediatek/filogic	Acer	Predator Connect W6x (OpenWrt U-Boot Layout)	1024	256	WiFi Router
+acer_predator-w6x-stock	mediatek/filogic	Acer	Predator Connect W6x (Stock Layout)	1024	256	WiFi Router
+actiontec_t1200h	bmips/bcm63268	Actiontec	T1200H	128	128	WiFi Router
+smartrg_sdg-841-t6	mediatek/mt7622	Adtran	SDG-841-t6	512	4096	WiFi Router
+smartrg_sdg-8612	mediatek/filogic	Adtran	SDG-8612	2048	8192	WiFi Router
+smartrg_sdg-8614	mediatek/filogic	Adtran	SDG-8614	2048	emmc	WiFi Router
+smartrg_sdg-8622	mediatek/filogic	Adtran	SDG-8622	2048	emmc	WiFi AP
+smartrg_sdg-8632	mediatek/filogic	Adtran	SDG-8632	2048	emmc	WiFi AP
+smartrg_sdg-8733	mediatek/filogic	Adtran	SDG-8733	2048	8192	WiFi Router
+smartrg_sdg-8733a	mediatek/filogic	Adtran	SDG-8733A	2048	8192	WiFi Router
+smartrg_sdg-8734	mediatek/filogic	Adtran	SDG-8734	2048	8192	WiFi Router
+aerohive_br200-wp	mpc85xx/p1010	Aerohive	BR200-WP	256	64	WiFi Router
+aerohive_hiveap-330	mpc85xx/p1020	Aerohive	HiveAP-330	256	64	WiFi AP
+airpi_ap3000m	mediatek/filogic	Airpi	AP3000M	1024	emmc	WiFi AP
+airtight_c-75	ath79/generic	AirTight Networks	C-75	128	32	WiFi AP
+ampedwireless_ally-00x19k	ramips/mt7621	Amped Wireless	ALLY-00X19K	128	128	Range Extender
+ampedwireless_ally-r1900k	ramips/mt7621	Amped Wireless	ALLY-R1900K	128	128	WiFi Router
+arcadyan_we420223-99	ramips/mt7621	Arcadyan	WE420223-99	128	32	WiFi AP
+arris_tr4400-v2	ipq806x/generic	Arris	TR4400 (v2)	512	256	WiFi Router
+aruba_ap-303	ipq40xx/generic	Aruba	AP-303	512	128	WiFi AP
+aruba_ap-303h	ipq40xx/generic	Aruba	AP-303H	512	128	WiFi AP
+aruba_ap-365	ipq40xx/generic	Aruba	AP-365	512	128	WiFi AP
+asiarf_ap7622-wh1	mediatek/mt7622	AsiaRF	AP7622-WH1	512	128	WiFi Router
+asiarf_ap7986-003	mediatek/filogic	AsiaRF	AP7986 003	512	128	WiFi Router
+askey_rt4230w-rev6	ipq806x/generic	Askey	RT4230W (REV6)	1024	512	WiFi Router
+asrock_g10	ipq806x/generic	ASRock	G10	512	128	WiFi Router
+asus_4g-ax56	ramips/mt7621	ASUS	4G-AX56	512	128	Router
+asus_gt-ac5300	bcm4908/generic	ASUS	GT-AC5300	1024	256	WiFi Router
+asus_map-ac2200	ipq40xx/generic	ASUS	Lyra (MAP-AC2200)	256	128	WiFi Router
+asus_map-ac1300	ipq40xx/generic	ASUS	Lyra Mini (MAP-AC1300)	256	128	WiFi AP
+asus_rt-ac3100	bcm53xx/generic	ASUS	RT-AC3100	512	128	WiFi Router
+asus_rt-ac3200	bcm53xx/generic	ASUS	RT-AC3200	256	128	WiFi Router
+asus_rt-ac42u	ipq40xx/generic	ASUS	RT-AC42U	256	128	WiFi Router
+asus_rt-ac5300	bcm53xx/generic	ASUS	RT-AC5300	512	128	WiFi Router
+asus_rt-ac56u	bcm53xx/generic	ASUS	RT-AC56U	256	128	WiFi Router
+asus_rt-ac59u-v2	ath79/generic	ASUS	RT-AC59U (v2)	128	32	WiFi Router
+asus_rt-ac65p	ramips/mt7621	ASUS	RT-AC65P	256	128	WiFi Router
+asus_rt-ac68u	bcm53xx/generic	ASUS	RT-AC68U	256	128	WiFi Router
+asus_rt-ac85p	ramips/mt7621	ASUS	RT-AC85P	256	128	WiFi Router
+asus_rt-ac87u	bcm53xx/generic	ASUS	RT-AC87U	256	128	WiFi Router
+asus_rt-ac88u	bcm53xx/generic	ASUS	RT-AC88U	512	128	WiFi Router
+asus_rt-ax52	mediatek/filogic	ASUS	RT-AX52	256	128	WiFi Router
+asus_rt-ax53u	ramips/mt7621	ASUS	RT-AX53U	256	128	WiFi Router
+asus_rt-ax54	ramips/mt7621	ASUS	RT-AX54	256	128	WiFi Router
+asus_rt-ax57m	mediatek/filogic	ASUS	RT-AX57M	256	128	WiFi Router
+asus_rt-ax59u	mediatek/filogic	ASUS	RT-AX59U	512	128	WiFi Router
+asus_rt-n16	bcm47xx/mips74k	ASUS	RT-N16	128	32	WiFi Router
+asus_rt-n18u	bcm53xx/generic	ASUS	RT-N18U	256	128	WiFi Router
+asus_rt-n66u	bcm47xx/mips74k	ASUS	RT-N66U	256	32	WiFi Router
+asus_rt-n66w	bcm47xx/mips74k	ASUS	RT-N66W	256	32	WiFi Router
+asus_tuf-ax4200	mediatek/filogic	ASUS	TUF-AX4200	512	256	WiFi Router
+asus_tuf-ax4200q	mediatek/filogic	ASUS	TUF-AX4200Q	512	256	WiFi Router
+asus_tuf-ax6000	mediatek/filogic	ASUS	TUF-AX6000	512	256	WiFi Router
+asus_zenwifi-bt8	mediatek/filogic	ASUS	ZenWiFi BT8	1024	128	WiFi Router
+asus_zenwifi-bt8-ubootmod	mediatek/filogic	ASUS	ZenWiFi BT8 (U-Boot mod)	1024	128	WiFi Router
+asus_zenwifi-cd6r	ath79/generic	ASUS	ZenWiFi CD6R	128	32	WiFi Router
+asus_rt-ax89x	qualcommax/ipq807x	ASUS	RT-AX89X	1024	256	WiFi Router
+atmel_at91sam9g15ek	at91/sam9x	Atmel	AT91SAM9G15-EK	128	256	Single Board Computer
+atmel_at91sam9g25ek	at91/sam9x	Atmel	AT91SAM9G25-EK	128	256	Single Board Computer
+atmel_at91sam9g35ek	at91/sam9x	Atmel	AT91SAM9G35-EK	128	256	Single Board Computer
+atmel_at91sam9m10g45ek	at91/sam9x	Atmel	AT91SAM9M10G45-EK	128	256	Single Board Computer
+atmel_at91sam9x25ek	at91/sam9x	Atmel	AT91SAM9X25-EK	128	256	Single Board Computer
+atmel_at91sam9x35ek	at91/sam9x	Atmel	AT91SAM9X35-EK	128	256	Single Board Computer
+avm_fritzbox-4040	ipq40xx/generic	AVM	FRITZ!Box 4040	256	32	WiFi Router
+avm_fritzbox-7530	ipq40xx/generic	AVM	FRITZ!Box 7530	256	128	WiFi Router
+avm_fritzrepeater-1200	ipq40xx/generic	AVM	FRITZ!Repeater 1200	256	128	Range Extender
+avm_fritzrepeater-3000	ipq40xx/generic	AVM	FRITZ!Repeater 3000	256	128	Range Extender
+avnet_zynq-zed	zynq/generic	Avnet	ZedBoard	512	32	Single Board Computer
+bazis_ax3000wm	mediatek/filogic	Bazis	AX3000WM	256	128	WiFi Router
+beeline_smartbox-flash	ramips/mt7621	Beeline	SmartBox Flash	256	128	WiFi Router
+beeline_smartbox-giga	ramips/mt7621	Beeline	SmartBox GIGA	256	128	WiFi Router
+beeline_smartbox-pro	ramips/mt7621	Beeline	SmartBox PRO	256	256	WiFi Router
+beeline_smartbox-turbo	ramips/mt7621	Beeline	SmartBox TURBO	256	256	WiFi Router
+beeline_smartbox-turbo-plus	ramips/mt7621	Beeline	SmartBox TURBO+	128	128	WiFi Router
+belkin_rt1800	ramips/mt7621	Belkin	RT1800	256	128	WiFi Router
+bolt_arion	ramips/mt7621	BOLT	Arion	128	32	WiFi Router
+buffalo_wsr-2533dhp2	mediatek/mt7622	Buffalo	WSR-2533DHP2	256	128	WiFi Router
+buffalo_wsr-2533dhpl2	ramips/mt7621	Buffalo	WSR-2533DHPL2	128	128	WiFi Router
+buffalo_wsr-2533dhpls	ramips/mt7621	Buffalo	WSR-2533DHPLS	256	128	WiFi Router
+buffalo_wsr-3200ax4s	mediatek/mt7622	Buffalo	WSR-3200AX4S	512	128	WiFi Router
+buffalo_wsr-6000ax8	mediatek/filogic	Buffalo	WSR-6000AX8	512	128	WiFi Router
+buffalo_wtr-m2133hp	ipq40xx/generic	Buffalo	WTR-M2133HP	512	128	WiFi Router
+buffalo_wxr-1900dhp	bcm53xx/generic	Buffalo	WXR-1900DHP	512	128	WiFi Router
+buffalo_wxr-2533dhp	ipq806x/generic	Buffalo	WXR-2533DHP	512	256	WiFi Router
+buffalo_wxr-5950ax12	qualcommax/ipq807x	Buffalo	WXR-5950AX12	1024	256	WiFi Router
+buffalo_wzr-1750dhp	bcm53xx/generic	Buffalo	WZR-1750DHP	512	128	WiFi Router
+buffalo_wzr-600dhp	ath79/generic	Buffalo	WZR-600DHP	128	32	WiFi Router
+buffalo_wzr-600dhp2	bcm53xx/generic	Buffalo	WZR-600DHP2	256	128	WiFi Router
+buffalo_wzr-900dhp	bcm53xx/generic	Buffalo	WZR-900DHP	256	128	WiFi Router
+buffalo_wzr-hp-ag300h	ath79/generic	Buffalo	WZR-HP-AG300H	128	32	WiFi Router
+cetron_ct3003	mediatek/filogic	Cetron	CT3003	256	128	WiFi Router
+checkpoint_l-50	kirkwood/generic	Check Point	L-50	512	512	WiFi Router
+checkpoint_v-80	mvebu/cortexa72	Check Point	V-80	2048	emmc	Router
+checkpoint_v-81	mvebu/cortexa72	Check Point	V-81	2048	emmc	Router
+meraki_mr24	apm821xx/nand	Cisco Meraki	MR24	128	32	WiFi Router
+meraki_mr30h	ipq40xx/generic	Cisco Meraki	MR30H	256	128	WiFi Router
+meraki_mr33	ipq40xx/generic	Cisco Meraki	MR33	256	128	WiFi AP
+meraki_mr42	ipq806x/generic	Cisco Meraki	MR42	512	128	WiFi AP
+meraki_mr52	ipq806x/generic	Cisco Meraki	MR52	512	128	WiFi AP
+meraki_mr74	ipq40xx/generic	Cisco Meraki	MR74	256	128	WiFi AP
+meraki_mx60	apm821xx/nand	Cisco Meraki	MX60	512	1024	Router
+meraki_mx64	bcm53xx/generic	Cisco Meraki	MX64	2048	1024	Router
+meraki_mx65	bcm53xx/generic	Cisco Meraki	MX65	2048	1024	Router
+meraki_z3	ipq40xx/generic	Cisco Meraki	Z3	512	128	WiFi Router
+cmcc_a10-ubootmod	mediatek/filogic	CMCC	A10 (OpenWrt U-Boot layout)	256	128	WiFi Router
+cmcc_a10-stock	mediatek/filogic	CMCC	A10 (stock layout)	256	128	WiFi Router
+cmcc_pz-l8	qualcommax/ipq50xx	CMCC	PZ-L8	256	128	WiFi Router
+cmcc_rax3000m	mediatek/filogic	CMCC	RAX3000M	512	128	WiFi Router
+cmcc_rm2-6	qualcommax/ipq807x	CMCC	RM2-6	512	256	WiFi AP
+comfast_cf-e393ax	mediatek/filogic	COMFAST	CF-E393AX	256	128	WiFi AP
+comfast_cf-wr632ax	mediatek/filogic	COMFAST	CF-WR632AX	512	128	Travel Router
+comfast_cf-wr632ax-ubootmod	mediatek/filogic	COMFAST	CF-WR632AX ((OpenWrt U-Boot layout))	512	128	Travel Router
+compex_wpq864	ipq806x/generic	Compex	WPQ864	1024	32	Single Board Computer
+comtrend_vg-8050	bmips/bcm63268	Comtrend	VG-8050	128	128	WiFi Router
+confiabits_mt7981	mediatek/filogic	Confiabits	MT7981	256	128	WiFi Router
+creatlentem_clt-r30b1	mediatek/filogic	CreatLentem	CLT-R30B1	256	128	WiFi Router
+creatlentem_clt-r30b1-ubi	mediatek/filogic	CreatLentem	CLT-R30B1 ((UBI))	256	128	WiFi Router
+creatlentem_clt-r30b1-112m	mediatek/filogic	CreatLentem	CLT-R30B1 (112M)	256	128	WiFi Router
+cudy_ap3000-v1	mediatek/filogic	Cudy	AP3000 (v1)	512	256	WiFi AP
+cudy_ap3000outdoor-v1	mediatek/filogic	Cudy	AP3000 Outdoor (v1)	256	128	WiFi AP
+cudy_ap3000wall-v1	mediatek/filogic	Cudy	AP3000 Wall (v1)	256	128	WiFi AP
+cudy_m3000-v1	mediatek/filogic	Cudy	M3000 (v1/v2)	256	128	WiFi Router
+cudy_m3000-v2-yt8821	mediatek/filogic	Cudy	M3000 (v2 with Motorcomm YT8821)	256	128	WiFi Router
+cudy_tr3000-256mb-v1	mediatek/filogic	Cudy	TR3000 (256mb v1)	512	128	Travel Router
+cudy_tr3000-v1-ubootmod	mediatek/filogic	Cudy	TR3000 (v1 (OpenWrt U-Boot layout))	512	128	Travel Router
+cudy_tr3000-v1	mediatek/filogic	Cudy	TR3000 (v1)	512	128	Travel Router
+cudy_wbr3000uax-v1-ubootmod	mediatek/filogic	Cudy	WBR3000UAX (v1 (OpenWrt U-Boot layout))	512	128	WiFi Router
+cudy_wbr3000uax-v1	mediatek/filogic	Cudy	WBR3000UAX (v1)	512	128	WiFi Router
+cudy_wr3000e-v1-ubootmod	mediatek/filogic	Cudy	WR3000E (v1 (OpenWrt U-Boot layout))	256	128	WiFi Router
+cudy_wr3000e-v1	mediatek/filogic	Cudy	WR3000E (v1)	256	128	WiFi Router
+cudy_wr3000h-v1-ubootmod	mediatek/filogic	Cudy	WR3000H (v1 (OpenWrt U-Boot layout))	256	128	WiFi Router
+cudy_wr3000h-v1	mediatek/filogic	Cudy	WR3000H (v1)	256	128	WiFi Router
+cudy_wr3000p-v1-ubootmod	mediatek/filogic	Cudy	WR3000P (v1 (OpenWrt U-Boot layout))	512	128	WiFi Router
+cudy_wr3000p-v1	mediatek/filogic	Cudy	WR3000P (v1)	512	128	WiFi Router
+cudy_wr3000s-v1-ubootmod	mediatek/filogic	Cudy	WR3000S (v1 (OpenWrt U-Boot layout))	256	128	WiFi Router
+cudy_wr3000s-v1	mediatek/filogic	Cudy	WR3000S (v1)	256	128	WiFi Router
+cudy_x6-v1	ramips/mt7621	Cudy	X6 (v1)	256	32	WiFi Router
+dlink_aquila-pro-ai-e30-a1	mediatek/filogic	D-Link	AQUILA PRO AI E30 (A1)	512	128	Range Extender
+dlink_aquila-pro-ai-m30-a1	mediatek/filogic	D-Link	AQUILA PRO AI M30 (A1)	512	128	WiFi Router
+dlink_aquila-pro-ai-m60-a1	mediatek/filogic	D-Link	AQUILA PRO AI M60 (A1)	512	128	WiFi Router
+dlink_covr-x1860-a1	ramips/mt7621	D-Link	COVR-X1860 (A1)	256	128	WiFi AP
+dlink_dap-x1860-a1	ramips/mt7621	D-Link	DAP-X1860 (A1)	256	128	Range Extender
+dlink_dir-1360-a1	ramips/mt7621	D-Link	DIR-1360 (A1)	256	128	WiFi Router
+dlink_dir-1960-a1	ramips/mt7621	D-Link	DIR-1960 (A1)	256	128	WiFi Router
+dlink_dir-2055-a1	ramips/mt7621	D-Link	DIR-2055 (A1)	256	128	WiFi Router
+dlink_dir-2150-a1	ramips/mt7621	D-Link	DIR-2150 (A1)	128	128	WiFi Router
+dlink_dir-2150-r1	ramips/mt7621	D-Link	DIR-2150 (R1)	128	128	WiFi Router
+dlink_dir-2640-a1	ramips/mt7621	D-Link	DIR-2640 (A1)	256	128	WiFi Router
+dlink_dir-2660-a1	ramips/mt7621	D-Link	DIR-2660 (A1)	256	128	WiFi Router
+dlink_dir-3040-a1	ramips/mt7621	D-Link	DIR-3040 (A1)	256	128	Router
+dlink_dir-3060-a1	ramips/mt7621	D-Link	DIR-3060 (A1)	256	128	WiFi AP
+dlink_dir-685	gemini/generic	D-Link	DIR-685 Xtreme N Storage Router	128	32	WiFi Router
+dlink_dir-853-a3	ramips/mt7621	D-Link	DIR-853 (A3)	256	128	WiFi Router
+dlink_dir-885l	bcm53xx/generic	D-Link	DIR-885L	256	32	WiFi Router
+dlink_dir-890l	bcm53xx/generic	D-Link	DIR-890L	256	32	WiFi Router
+dlink_dir-x1860-b1	ramips/mt7621	D-Link	DIR-X1860 (B1)	256	128	WiFi Router
+dlink_dwl-8610ap	bcm53xx/generic	D-Link	DWL-8610AP	512	128	WiFi AP
+dlink_eagle-pro-ai-m32-a1	mediatek/mt7622	D-Link	EAGLE PRO AI M32 (A1)	512	128	WiFi Router
+dlink_eagle-pro-ai-r32-a1	mediatek/mt7622	D-Link	EAGLE PRO AI R32 (A1)	512	128	WiFi Router
+d-team_newifi-d2	ramips/mt7621	D-Team	Newifi D2	512	32	WiFi Router
+dell_apl26-0ae	ath79/generic	Dell	SonicPoint (ACe (APL26-0AE))	256	32	WiFi AP
+dell_apl27-0b1	ath79/generic	Dell	SonicPoint (ACi (APL27-0B1))	256	32	WiFi AP
+devolo_magic-2-wifi-next	ipq40xx/generic	devolo	Magic 2 WiFi next	256	32	Range Extender
+dna_valokuitu-plus-ex400	ramips/mt7621	DNA	Valokuitu Plus EX400	256	256	WiFi Router
+100ask_dongshan-nezha-stu	d1/generic	Dongshan	Nezha STU devkit	512	256	Single Board Computer
+dynalink_dl-wrx36	qualcommax/ipq807x	Dynalink	DL-WRX36	1024	256	WiFi Router
+edgecore_eap102	qualcommax/ipq807x	Edgecore	EAP102	1024	32	WiFi AP
+edgecore_eap111	mediatek/filogic	Edgecore	EAP111	512	256	WiFi AP
+edimax_cax1800	qualcommax/ipq807x	Edimax	CAX1800	512	128	WiFi AP
+edup_ep-rt2960s	ramips/mt7621	EDUP	EP-RT2960S	256	128	WiFi Router
+edup_ep-rt2983	ramips/mt7621	EDUP	EP-RT2983	256	128	WiFi Router
+elecom_wmc-m1267gst2	ramips/mt7621	ELECOM	WMC-M1267GST2	256	32	WiFi Router
+elecom_wmc-s1267gs2	ramips/mt7621	ELECOM	WMC-S1267GS2	256	32	WiFi Router
+elecom_wmc-x1800gst	ramips/mt7621	ELECOM	WMC-X1800GST	512	128	WiFi Router
+elecom_wrc-1167gst2	ramips/mt7621	ELECOM	WRC-1167GST2	256	32	WiFi Router
+elecom_wrc-1750gst2	ramips/mt7621	ELECOM	WRC-1750GST2	256	32	WiFi Router
+elecom_wrc-2533gst2	ramips/mt7621	ELECOM	WRC-2533GST2	256	32	WiFi Router
+elecom_wrc-x1800gs	ramips/mt7621	ELECOM	WRC-X1800GS	256	128	WiFi Router
+elecom_wrc-x3000gs2	qualcommax/ipq50xx	ELECOM	WRC-X3000GS2	256	128	WiFi Router
+elecom_wrc-x3200gst3	mediatek/mt7622	ELECOM	WRC-X3200GST3	512	128	WiFi Router
+elecom_wsc-x1800gs	ramips/mt7621	ELECOM	WSC-X1800GS	512	128	Range Extender
+elecom_wrc-2533gent	mediatek/mt7622	ELECOM	WRC-2533GENT	512	4096	WiFi Router
+endian_4i-edge-200	kirkwood/generic	Endian	4i Edge 200	512	512	Router
+enterasys_ws-ap3705i	ath79/generic	Enterasys	WS-AP3705i	128	32	WiFi AP
+enterasys_ws-ap3710i	mpc85xx/p1020	Enterasys	WS-AP3710i	256	32	WiFi AP
+enterasys_ws-ap3715i	mpc85xx/p1010	Enterasys	WS-AP3715i	256	32	WiFi AP
+etisalat_s3	ramips/mt7621	Etisalat	S3	256	128	WiFi Router
+extreme_ap3935	ipq806x/generic	Extreme Networks	AP3935	512	32	WiFi AP
+extreme-networks_ws-ap3805i	ath79/generic	Extreme Networks	WS-AP3805i	256	64	WiFi Router
+extreme-networks_ws-ap3825i	mpc85xx/p1020	Extreme Networks	WS-AP3825i	256	64	WiFi AP
+extreme-networks_ws-ap3915i	ipq40xx/generic	Extreme Networks	WS-AP3915i	512	32	WiFi AP
+firefly_roc-rk3328-cc	rockchip/armv8	Firefly	ROC-RK3328-CC	2048	emmc	Single Board Computer
+fortinet_fap-221-c	ath79/generic	Fortinet	FAP-221-C	256	32	WiFi AP
+fortinet_fap-421e	ipq806x/generic	Fortinet	FAP-421E	256	32	WiFi AP
+fortinet_fg-30e	mvebu/cortexa9	Fortinet	FortiGate 30E	1024	128	Router
+fortinet_fg-50e	mvebu/cortexa9	Fortinet	FortiGate 50E	2048	128	Router
+fortinet_fg-51e	mvebu/cortexa9	Fortinet	FortiGate 51E	2048	128	Router
+fortinet_fg-52e	mvebu/cortexa9	Fortinet	FortiGate 52E	2048	128	Router
+fortinet_fwf-50e-2r	mvebu/cortexa9	Fortinet	FortiWiFi 50E-2R	2048	128	Router
+fortinet_fwf-51e	mvebu/cortexa9	Fortinet	FortiWiFi 51E	2048	128	Router
+friendlyarm_nanopc-t4	rockchip/armv8	FriendlyARM	NanoPC T4	4096	emmc	Single Board Computer
+friendlyarm_nanopi-m1-plus	sunxi/cortexa7	FriendlyARM	NanoPi M1 Plus	1024	emmc	Single Board Computer
+friendlyarm_nanopi-neo	sunxi/cortexa7	FriendlyARM	NanoPi NEO	512	sd	Single Board Computer
+friendlyarm_nanopi-neo-air	sunxi/cortexa7	FriendlyARM	NanoPi NEO Air	512	emmc	Single Board Computer
+friendlyarm_nanopi-neo-plus2	sunxi/cortexa53	FriendlyARM	NanoPi NEO Plus2	1024	8192	Single Board Computer
+friendlyarm_nanopi-neo2	sunxi/cortexa53	FriendlyARM	NanoPi NEO2	1024	sd	Single Board Computer
+friendlyarm_nanopi-r1	sunxi/cortexa7	FriendlyARM	NanoPi R1	1024	emmc	Single Board Computer
+friendlyarm_nanopi-r1s-h5	sunxi/cortexa53	FriendlyARM	Nanopi R1S H5	512	sd	Single Board Computer
+friendlyarm_nanopi-r2c	rockchip/armv8	FriendlyARM	NanoPi R2C	1024	sd	Router
+friendlyarm_nanopi-r2c-plus	rockchip/armv8	FriendlyARM	NanoPi R2C Plus	1024	emmc	Router
+friendlyarm_nanopi-r2s	rockchip/armv8	FriendlyARM	NanoPi R2S	1024	sd	Router
+friendlyarm_nanopi-r3s	rockchip/armv8	FriendlyARM	NanoPi R3S	2048	emmc	Single Board Computer
+friendlyarm_nanopi-r4s	rockchip/armv8	FriendlyARM	NanoPi R4S (4GB LPDDR4)	4096	sd	Single Board Computer
+friendlyarm_nanopi-r4s-enterprise	rockchip/armv8	FriendlyARM	NanoPi R4S Enterprise Edition (4GB LPDDR4)	4096	sd	Single Board Computer
+friendlyarm_nanopi-r5c	rockchip/armv8	FriendlyARM	NanoPi R5C	4096	emmc	WiFi Router
+friendlyarm_nanopi-r5s	rockchip/armv8	FriendlyARM	NanoPi R5S	4096	emmc	Single Board Computer
+friendlyarm_nanopi-r76s	rockchip/armv8	FriendlyARM	NanoPi R76S	4096	32	Single Board Computer
+friendlyarm_zeropi	sunxi/cortexa7	FriendlyARM	ZeroPi	512	sd	Single Board Computer
+gateworks_cambria	ixp4xx/generic	Gateworks	Cambria GW2358-4	128	32	Single Board Computer
+gatonetworks_gdsp	mediatek/filogic	GatoNetworks	gdsp	256	32	WiFi Router
+gehua_ghl-r-001	ramips/mt7621	GeHua	GHL-R-001	512	32	WiFi Router
+gemtek_wvrtm-127acn	ramips/mt7621	Gemtek	WVRTM-127ACN	128	128	WiFi Router
+gemtek_wvrtm-130acn	ramips/mt7621	Gemtek	WVRTM-130ACN	128	128	WiFi Router
+genexis_pulse-ex400	ramips/mt7621	Genexis	Pulse EX400	256	256	WiFi Router
+glinet_gl-ax1800	qualcommax/ipq60xx	GL.iNet	GL-AX1800	512	128	WiFi Router
+glinet_gl-axt1800	qualcommax/ipq60xx	GL.iNet	GL-AXT1800	512	128	Travel Router
+glinet_gl-b1300	ipq40xx/generic	GL.iNet	GL-B1300	256	32	WiFi Router
+glinet_gl-b3000	qualcommax/ipq50xx	GL.iNet	GL-B3000	512	128	WiFi Router
+glinet_gl-mt1300	ramips/mt7621	GL.iNet	GL-MT1300	256	32	Travel Router
+glinet_gl-mt2500-airoha	mediatek/filogic	GL.iNet	GL-MT2500 (Airoha PHY)	1024	emmc	Router
+glinet_gl-mt2500	mediatek/filogic	GL.iNet	GL-MT2500 (MaxLinear PHY)	1024	emmc	Router
+glinet_gl-mt3000	mediatek/filogic	GL.iNet	GL-MT3000	512	256	Travel Router
+glinet_gl-mt3600be	mediatek/filogic	GL.iNet	GL-MT3600BE	512	512	Travel Router
+glinet_gl-mt6000	mediatek/filogic	GL.iNet	GL-MT6000	1024	emmc	WiFi Router
+glinet_gl-x3000	mediatek/filogic	GL.iNet	GL-X3000	512	emmc	Router
+glinet_gl-xe3000	mediatek/filogic	GL.iNet	GL-XE3000	512	emmc	Travel Router - Battery powered
+globalscale_mirabox	mvebu/cortexa9	Globalscale	Mirabox	1024	1024	Single Board Computer
+globalscale_sheevaplug	kirkwood/generic	Globalscale	Sheevaplug	512	512	other
+h3c_magic-nx30-pro	mediatek/filogic	H3C	Magic NX30 Pro	256	128	WiFi Router
+h3c_tx1800-plus	ramips/mt7621	H3C	TX1800 Plus	256	128	WiFi Router
+h3c_tx1801-plus	ramips/mt7621	H3C	TX1801 Plus	256	128	WiFi Router
+h3c_tx1806	ramips/mt7621	H3C	TX1806	256	128	WiFi Router
+haier_har-20s2u1	ramips/mt7621	Haier	HAR-20S2U1	256	128	WiFi Router
+hak5_wifi-pineapple-mk7	ramips/mt76x8	Hak5	WiFi Pineapple Mark 7	256	32	other
+hpe_msm460	mpc85xx/p1020	Hewlett-Packard	MSM460	256	128	WiFi AP
+hilink_hlk-7688a	ramips/mt76x8	Hi-Link	HLK-7688A	128	32	other
+hilink_hlk-7621a-evb	ramips/mt7621	HiLink	HLK-7621A evaluation board	256	256	Router
+hilink_hlk-7628n	ramips/mt76x8	HiLink	HLK-7628N	128	32	other
+hinlink_h28k	rockchip/armv8	HINLINK	H28K	4096	emmc	Router
+huasifei_wh3000	mediatek/filogic	Huasifei	WH3000	1024	emmc	Travel Router
+huasifei_wh3000-pro-emmc	mediatek/filogic	Huasifei	WH3000 Pro (eMMC)	1024	emmc	Travel Router
+huasifei_wh3000-pro-nand	mediatek/filogic	Huasifei	WH3000 Pro (NAND)	1024	emmc	Travel Router
+huasifei_wh3000r-nand	mediatek/filogic	Huasifei	WH3000R (NAND)	1024	emmc	Travel Router
+huawei_ap5030dn	ath79/generic	Huawei	AP5030DN	256	32	WiFi AP
+huawei_ap6010dn	ath79/generic	Huawei	AP6010DN	128	32	WiFi AP
+iodata_wn-ax1167gr2	ramips/mt7621	I-O DATA	WN-AX1167GR2	128	128	WiFi Router
+iodata_wn-ax2033gr	ramips/mt7621	I-O DATA	WN-AX2033GR	128	128	WiFi Router
+iodata_wn-ax2033gr2	ramips/mt7621	I-O DATA	WN-AX2033GR2	128	128	WiFi Router
+iodata_wn-dax3000gr	qualcommax/ipq50xx	I-O DATA	WN-DAX3000GR	512	128	WiFi Router
+iodata_wn-deax1800gr	ramips/mt7621	I-O DATA	WN-DEAX1800GR	256	128	WiFi Router
+iodata_wn-dx1167r	ramips/mt7621	I-O DATA	WN-DX1167R	128	128	WiFi Router
+iodata_wn-dx1200gr	ramips/mt7621	I-O DATA	WN-DX1200GR	128	128	WiFi Router
+iodata_wn-dx2033gr	ramips/mt7621	I-O DATA	WN-DX2033GR	128	128	WiFi Router
+i2se_duckbill	mxs/generic	I2SE	Duckbill	128	sd	Single Board Computer
+iei_puzzle-m901	mvebu/cortexa72	iEi	Puzzle-M901	4096	emmc	Router
+iei_puzzle-m902	mvebu/cortexa72	iEi	Puzzle-M902	4096	emmc	Router
+imou_hx21	mediatek/filogic	Imou	HX21	256	128	WiFi Router
+iom_iconnect-1.1	kirkwood/generic	Iomega	Iconnect	256	512	WiFi Router
+iptime_a3004t	ramips/mt7621	ipTIME	A3004T	256	128	WiFi Router
+iptime_a6004mx	mediatek/mt7629	ipTIME	A6004MX	128	128	WiFi Router
+iptime_ax2002m	ramips/mt7621	ipTIME	AX2002MESH	128	128	WiFi Router
+iptime_ax2004m	ramips/mt7621	ipTIME	AX2004M	256	128	WiFi Router
+iptime_ax3000m	mediatek/filogic	ipTIME	AX3000M	256	128	WiFi Router
+iptime_ax3000q	mediatek/filogic	ipTIME	AX3000Q	256	128	WiFi Router
+iptime_ax3000se	mediatek/filogic	ipTIME	AX3000SE	256	128	WiFi Router
+iptime_ax3000sm	mediatek/filogic	ipTIME	AX3000SM	256	128	WiFi Router
+iptime_ax7800m-6e	mediatek/filogic	ipTIME	AX7800M-6E	512	128	WiFi Router
+iptime_t5004	ramips/mt7621	ipTIME	T5004	128	128	Router
+itus_shield-router	octeon/generic	Itus Networks	Shield Router	1024	emmc	Router
+jcg_q20	ramips/mt7621	JCG	Q20	256	128	WiFi Router
+jcg_q30-pro	mediatek/filogic	JCG	Q30 PRO	256	128	WiFi Router
+jdcloud_re-cp-03	mediatek/filogic	JDCloud	RE-CP-03	1024	emmc	WiFi Router
+jdcloud_re-sp-01b	ramips/mt7621	JDCloud	RE-SP-01B	512	32	WiFi Router
+keenetic_kn-1112	ramips/mt76x8	Keenetic	KN-1112	128	32	WiFi Router
+keenetic_kn-1212	ramips/mt76x8	Keenetic	KN-1212	128	32	WiFi Router
+keenetic_kn-1221	ramips/mt76x8	Keenetic	KN-1221	128	32	WiFi Router
+keenetic_kn-1613	ramips/mt76x8	Keenetic	KN-1613	128	32	WiFi Router
+keenetic_kn-1711	ramips/mt76x8	Keenetic	KN-1711	128	32	WiFi Router
+keenetic_kn-1713	ramips/mt76x8	Keenetic	KN-1713	128	32	WiFi Router
+keenetic_kn-1910	ramips/mt7621	Keenetic	KN-1910	128	128	WiFi Router
+keenetic_kn-3010	ramips/mt7621	Keenetic	KN-3010	128	32	WiFi Router
+keenetic_kn-3510	ramips/mt7621	Keenetic	KN-3510	256	128	WiFi AP
+keenetic_kn-3811	mediatek/filogic	Keenetic	KN-3811	512	256	WiFi Router
+keenetic_kn-3911	mediatek/filogic	Keenetic	KN-3911	512	128	Range Extender
+konka_komi-a31	mediatek/filogic	Konka	KOMI A31	256	128	WiFi Router
+lemaker_bananapi	sunxi/cortexa7	LeMaker	Banana Pi	1024	sd	Single Board Computer
+lemaker_bananapro	sunxi/cortexa7	LeMaker	Banana Pro	1024	sd	Single Board Computer
+lenovo_newifi-d1	ramips/mt7621	Lenovo	Newifi D1	256	32	WiFi Router
+libretech_all-h3-cc-h5	sunxi/cortexa53	Libre Computer	ALL-H3-CC (H5)	2048	emmc	Single Board Computer
+linkease_easepi-r1	rockchip/armv8	LinkEase	EasePi R1	4096	emmc	Single Board Computer
+linksprite_a10-pcduino	sunxi/cortexa8	LinkSprite	pcDuino	1024	4096	Single Board Computer
+linksprite_pcduino3	sunxi/cortexa7	LinkSprite	pcDuino3	1024	4096	Single Board Computer
+linksprite_pcduino3-nano	sunxi/cortexa7	LinkSprite	pcDuino3 Nano	1024	4096	Single Board Computer
+linksys_e4200-v2	kirkwood/generic	Linksys	E4200 (v2)	128	128	WiFi Router
+linksys_e5600	ramips/mt7621	Linksys	E5600	128	128	WiFi Router
+linksys_e7350	ramips/mt7621	Linksys	E7350	256	128	WiFi Router
+linksys_e8350-v1	ipq806x/generic	Linksys	E8350 (v1)	512	128	WiFi Router
+linksys_e8450	mediatek/mt7622	Linksys	E8450	512	128	WiFi Router
+linksys_e8450-ubi	mediatek/mt7622	Linksys	E8450 (UBI)	512	128	WiFi Router
+linksys_ea4500	kirkwood/generic	Linksys	EA4500	128	128	WiFi Router
+linksys_ea4500-v3	ath79/nand	Linksys	EA4500 (v3)	128	128	WiFi Router
+linksys_ea6300-v1	bcm53xx/generic	Linksys	EA6300 (v1)	128	128	WiFi Router
+linksys_ea6350v3	ipq40xx/generic	Linksys	EA6350 (v3)	256	128	WiFi Router
+linksys_ea6350-v4	ramips/mt7621	Linksys	EA6350 (v4)	128	128	WiFi Router
+linksys_ea6500-v2	bcm53xx/generic	Linksys	EA6500 (v2)	256	128	WiFi Router
+linksys_ea7300-v1	ramips/mt7621	Linksys	EA7300 (v1)	256	128	WiFi Router
+linksys_ea7300-v2	ramips/mt7621	Linksys	EA7300 (v2)	256	128	WiFi Router
+linksys_ea7500-v1	ipq806x/generic	Linksys	EA7500 (v1)	256	128	WiFi Router
+linksys_ea7500-v2	ramips/mt7621	Linksys	EA7500 (v2)	256	128	WiFi Router
+linksys_ea7500-v3	mediatek/mt7629	Linksys	EA7500 (v3)	256	128	WiFi Router
+linksys_ea8100-v1	ramips/mt7621	Linksys	EA8100 (v1)	256	128	WiFi Router
+linksys_ea8100-v2	ramips/mt7621	Linksys	EA8100 (v2)	256	128	WiFi Router
+linksys_ea8300	ipq40xx/generic	Linksys	EA8300	256	256	WiFi Router
+linksys_ea8500	ipq806x/generic	Linksys	EA8500	512	128	WiFi Router
+linksys_ea9200	bcm53xx/generic	Linksys	EA9200 (v1)	256	128	WiFi Router
+linksys_ea9500	bcm53xx/generic	Linksys	EA9500	256	128	WiFi Router
+linksys_homewrk	qualcommax/ipq807x	Linksys	HomeWRK	2048	1024	WiFi Router
+linksys_mr5500	qualcommax/ipq50xx	Linksys	MR5500	512	256	WiFi Router
+linksys_mr6350	ipq40xx/generic	Linksys	MR6350	256	256	WiFi Router
+linksys_mr7350	qualcommax/ipq60xx	Linksys	MR7350	512	32	WiFi Router
+linksys_mr7500	qualcommax/ipq60xx	Linksys	MR7500	512	512	WiFi Router
+linksys_mr8300	ipq40xx/generic	Linksys	MR8300	512	256	WiFi Router
+linksys_mr9000	ipq40xx/generic	Linksys	MR9000	512	256	WiFi Router
+linksys_mx2000	qualcommax/ipq50xx	Linksys	MX2000	512	256	WiFi Router
+linksys_mx4200v1	qualcommax/ipq807x	Linksys	MX4200 (v1)	1024	512	WiFi Router
+linksys_mx4200v2	qualcommax/ipq807x	Linksys	MX4200 (v2)	1024	512	WiFi Router
+linksys_mx4300	qualcommax/ipq807x	Linksys	MX4300	2048	1024	WiFi Router
+linksys_mx5500	qualcommax/ipq50xx	Linksys	MX5500	512	256	WiFi Router
+linksys_mx6200	qualcommax/ipq50xx	Linksys	MX6200	512	256	WiFi Router
+linksys_mx8500	qualcommax/ipq807x	Linksys	MX8500	1024	512	WiFi Router
+linksys_spnmx56	qualcommax/ipq50xx	Linksys	SPNMX56	512	256	WiFi Router
+linksys_whw01	ipq40xx/generic	Linksys	WHW01	256	256	WiFi Router
+linksys_whw03	ipq40xx/generic	Linksys	WHW03	512	512	WiFi Router
+linksys_whw03v2	ipq40xx/generic	Linksys	WHW03 (V2)	512	512	WiFi Router
+linksys_wrt1200ac	mvebu/cortexa9	Linksys	WRT1200AC	512	128	WiFi Router
+linksys_wrt1900ac-v1	mvebu/cortexa9	Linksys	WRT1900AC (v1)	256	128	WiFi Router
+linksys_wrt1900ac-v2	mvebu/cortexa9	Linksys	WRT1900AC (v2)	512	128	WiFi Router
+linksys_wrt1900acs	mvebu/cortexa9	Linksys	WRT1900ACS (v1)	512	128	WiFi Router
+linksys_wrt3200acm	mvebu/cortexa9	Linksys	WRT3200ACM	512	256	WiFi Router
+linksys_wrt32x	mvebu/cortexa9	Linksys	WRT32X	512	256	WiFi Router
+luma_wrtq-329acn	ipq40xx/generic	Luma Home	WRTQ-329ACN	256	128	WiFi AP
+lunzn_fastrhino-r66s	rockchip/armv8	Lunzn	FastRhino R66S	2048	sd	Router
+luxul_abr-4500-v1	bcm53xx/generic	Luxul	ABR-4500	512	512	Router
+luxul_xbr-4500-v1	bcm53xx/generic	Luxul	XBR-4500	512	512	Router
+widora_mangopi-mq-pro	d1/generic	MangoPi	MQ Pro	512	sd	Single Board Computer
+mediatek_linkit-smart-7688	ramips/mt76x8	MediaTek	LinkIt Smart 7688	128	32	Single Board Computer
+meraki_mr18	ath79/nand	Meraki	MR18	128	128	WiFi Router
+meraki_mr26	bcm53xx/generic	Meraki	MR26	128	128	WiFi AP
+meraki_mr32	bcm53xx/generic	Meraki	MR32	128	128	WiFi AP
+mercusys_mr80x-v3	mediatek/filogic	MERCUSYS	MR80X (v3)	512	128	WiFi Router
+mercusys_mr85x	mediatek/filogic	MERCUSYS	MR85X	512	128	WiFi Router
+mercusys_mr90x-v1	mediatek/filogic	MERCUSYS	MR90X v1	512	128	WiFi Router
+mercusys_mr90x-v1-ubi	mediatek/filogic	MERCUSYS	MR90X v1 (UBI)	512	128	WiFi Router
+methode_edpu	mvebu/cortexa53	Methode	eDPU	512	emmc	Single Board Computer
+methode_udpu	mvebu/cortexa53	Methode	micro-DPU (uDPU)	512	emmc	Single Board Computer
+microchip_sama5d27-som1-ek	at91/sama5	Microchip	SAMA5D27 SOM1 Ek	128	sd	Single Board Computer
+microchip_sama5d3-xplained	at91/sama5	Microchip	SAMA5D3 Xplained	256	256	Single Board Computer
+microchip_sama5d4-xplained	at91/sama5	Microchip	SAMA5D4 Xplained	512	512	Single Board Computer
+microchip_sama7g5-ek	at91/sama7	Microchip	SAMA7G5-EK	512	128	Single Board Computer
+mobipromo_cm520-79f	ipq40xx/generic	MobiPromo	CM520-79F	512	128	WiFi Router
+mofinetwork_mofi5500-5gxelte	ramips/mt7621	MoFi Network	MOFI5500-5GXeLTE	512	32	WiFi Router
+mts_wg430223	ramips/mt7621	MTS	WG430223	128	128	WiFi Router
+nec_wg2600hp	ipq806x/generic	NEC	Aterm WG2600HP	512	32	WiFi Router
+netcore_n60	mediatek/filogic	Netcore	N60	256	128	WiFi Router
+netcore_n60-pro	mediatek/filogic	Netcore	N60 Pro	512	128	WiFi Router
+netcraze_nap-630	mediatek/filogic	Netcraze	NAP-630	512	128	WiFi AP
+netcraze_nc-1812	mediatek/filogic	Netcraze	NC-1812	1024	256	WiFi Router
+netgear_wndr4700	apm821xx/nand	NETGEAR	Centria N900 WNDR4700	256	128	WiFi Router
+netgear_dgnd3800b	bmips/bcm6368	NETGEAR	DGND3800B	128	32	WiFi Router
+netgear_eax12	ramips/mt7621	NETGEAR	EAX12	256	128	Range Extender
+netgear_eax17	mediatek/filogic	NETGEAR	EAX17	512	128	Range Extender
+netgear_lbr20	ipq40xx/generic	NETGEAR	LBR20	512	256	WiFi Router
+netgear_r7500	ipq806x/generic	NETGEAR	Nighthawk X4 R7500 (v1)	256	128	WiFi Router
+netgear_r7500v2	ipq806x/generic	NETGEAR	Nighthawk X4 R7500 (v2)	256	128	WiFi Router
+netgear_r7800	ipq806x/generic	NETGEAR	Nighthawk X4S R7800	512	128	WiFi Router
+netgear_xr450	ipq806x/generic	NETGEAR	Nighthawk XR450	512	256	WiFi Router
+netgear_xr500	ipq806x/generic	NETGEAR	Nighthawk XR500	512	256	WiFi Router
+netgear_pgzng1	ath79/nand	NETGEAR	PGZNG1	256	256	other
+netgear_r6100	ath79/nand	NETGEAR	R6100	128	128	WiFi AP
+netgear_r6220	ramips/mt7621	NETGEAR	R6220	128	128	WiFi Router
+netgear_r6250-v1	bcm53xx/generic	NETGEAR	R6250	256	128	WiFi Router
+netgear_r6260	ramips/mt7621	NETGEAR	R6260	128	128	WiFi Router
+netgear_r6300-v2	bcm53xx/generic	NETGEAR	R6300 (v2)	256	128	WiFi Router
+netgear_r6350	ramips/mt7621	NETGEAR	R6350	128	128	WiFi Router
+netgear_r6700-v2	ramips/mt7621	NETGEAR	R6700 (v2)	256	128	WiFi Router
+netgear_r6800	ramips/mt7621	NETGEAR	R6800	256	128	WiFi Router
+netgear_r6850	ramips/mt7621	NETGEAR	R6850	128	128	WiFi Router
+netgear_r6900-v2	ramips/mt7621	NETGEAR	R6900 (v2)	256	128	WiFi Router
+netgear_r7000	bcm53xx/generic	NETGEAR	R7000	256	128	WiFi Router
+netgear_r7200	ramips/mt7621	NETGEAR	R7200	256	128	WiFi Router
+netgear_r7450	ramips/mt7621	NETGEAR	R7450	256	128	WiFi Router
+netgear_r7900	bcm53xx/generic	NETGEAR	R7900	256	128	WiFi Router
+netgear_r8000	bcm53xx/generic	NETGEAR	R8000	256	128	WiFi Router
+netgear_rbr20	ipq40xx/generic	NETGEAR	RBR20	512	256	WiFi Router
+netgear_rbr50	ipq40xx/generic	NETGEAR	RBR50 (v1)	512	32	WiFi Router
+netgear_rbs20	ipq40xx/generic	NETGEAR	RBS20	256	128	WiFi AP
+netgear_rbs50	ipq40xx/generic	NETGEAR	RBS50 (v1)	512	32	WiFi Router
+netgear_srr60	ipq40xx/generic	NETGEAR	SRR60	512	32	WiFi Router
+netgear_srs60	ipq40xx/generic	NETGEAR	SRS60	512	32	WiFi Router
+netgear_wac104	ramips/mt7621	NETGEAR	WAC104	128	128	WiFi AP
+netgear_wac124	ramips/mt7621	NETGEAR	WAC124	128	128	WiFi AP
+netgear_wax202	ramips/mt7621	NETGEAR	WAX202	512	128	WiFi AP
+netgear_wax206	mediatek/mt7622	NETGEAR	WAX206	512	256	WiFi Router
+netgear_wax214v2	ramips/mt7621	NETGEAR	WAX214v2	512	128	WiFi AP
+netgear_wax220	mediatek/filogic	NETGEAR	WAX220	1024	128	WiFi AP
+netgear_wndap620	apm821xx/nand	NETGEAR	WNDAP620 (Premium Wireless-N)	128	32	WiFi AP
+netgear_wndap660	apm821xx/nand	NETGEAR	WNDAP660 (Dual Radio Dual Band Wireless-N)	256	32	WiFi AP
+netgear_wndr3700-v4	ath79/nand	NETGEAR	WNDR3700 (v4)	128	128	WiFi Router
+netgear_wndr4300sw	ath79/nand	NETGEAR	WNDR4300SW	128	128	WiFi Router
+netgear_wndr4300tn	ath79/nand	NETGEAR	WNDR4300TN	128	128	WiFi Router
+netgear_wnr3500l-v1-na	bcm47xx/mips74k	NETGEAR	WNR3500L (v1 (NA))	128	128	WiFi Router
+netgear_wnr3500l-v2	bcm47xx/mips74k	NETGEAR	WNR3500L (v2)	128	128	WiFi Router
+netgear_r8000p	bcm4908/generic	NETGEAR	R8000P	512	128	WiFi Router
+netgear_rax120v2	qualcommax/ipq807x	NETGEAR	RAX120v2	1024	512	WiFi Router
+netgear_sxr80	qualcommax/ipq807x	NETGEAR	SXR80	1024	512	WiFi Router
+netgear_sxs80	qualcommax/ipq807x	NETGEAR	SXS80	1024	512	WiFi Router
+netgear_wac510	ipq40xx/generic	NETGEAR	WAC510	256	128	WiFi AP
+netgear_wax214	qualcommax/ipq60xx	NETGEAR	WAX214	512	128	WiFi AP
+netgear_wax218	qualcommax/ipq807x	NETGEAR	WAX218	512	256	WiFi AP
+netgear_wax610	qualcommax/ipq60xx	NETGEAR	WAX610	512	128	WiFi AP
+netgear_wax610y	qualcommax/ipq60xx	NETGEAR	WAX610Y	512	128	WiFi AP
+netgear_wax620	qualcommax/ipq807x	NETGEAR	WAX620	1024	512	WiFi AP
+netgear_wax630	qualcommax/ipq807x	NETGEAR	WAX630	1024	512	WiFi AP
+netis_eap930-v1	mediatek/filogic	netis	EAP930 V1	256	128	WiFi AP
+netis_n6	ramips/mt7621	netis	N6	256	128	Router
+netis_nx30v2	mediatek/filogic	netis	NX30 (V2)	256	128	WiFi Router
+netis_nx31	mediatek/filogic	netis	NX31	256	128	WiFi Router
+netis_nx32u	mediatek/filogic	netis	NX32U	256	128	WiFi Router
+netis_wf2881	ramips/mt7621	netis	WF2881	128	128	WiFi Router
+nokia_ea0326gmp	mediatek/filogic	Nokia	EA0326GMP	256	128	WiFi Router
+fsl_ls1012a-frdm	layerscape/armv8_64b	NXP	FRDM-LS1012A	512	64	Single Board Computer
+fsl_ls1046a-frwy	layerscape/armv8_64b	NXP	FRWY-LS1046A (Default)	4096	64	Single Board Computer
+fsl_ls1046a-frwy-sdboot	layerscape/armv8_64b	NXP	FRWY-LS1046A (SD Card Boot)	4096	64	Single Board Computer
+fsl_ls1012a-rdb	layerscape/armv8_64b	NXP	LS1012A-RDB	1024	64	Single Board Computer
+fsl_ls1021a-iot-sdboot	layerscape/armv7	NXP	LS1021A-IoT (SD Card Boot)	1024	128	Router
+fsl_ls1028a-rdb	layerscape/armv8_64b	NXP	LS1028A-RDB (Default)	4096	256	Single Board Computer
+fsl_ls1028a-rdb-sdboot	layerscape/armv8_64b	NXP	LS1028A-RDB (SD Card Boot)	4096	256	Single Board Computer
+fsl_ls1043a-rdb	layerscape/armv8_64b	NXP	LS1043A-RDB (Default)	2048	128	Single Board Computer
+fsl_ls1043a-rdb-sdboot	layerscape/armv8_64b	NXP	LS1043A-RDB (SD Card Boot)	2048	128	Single Board Computer
+observa_vh4032n	bmips/bcm6368	Observa	VH4032N	128	32	WiFi Router
+ocedo_panda	mpc85xx/p1020	Ocedo	Panda	1024	256	WiFi Router
+olimex_a10-olinuxino-lime	sunxi/cortexa8	Olimex	A10-OLinuXino-LIME	512	sd	Single Board Computer
+olimex_a13-olinuxino	sunxi/cortexa8	Olimex	A13-OLinuXino	512	4096	Single Board Computer
+olimex_a20-olinuxino-lime	sunxi/cortexa7	Olimex	A20-OLinuXino-LIME	512	sd	Single Board Computer
+olimex_a20-olinuxino-lime2	sunxi/cortexa7	Olimex	A20-OLinuXino-LIME2	1024	sd	Single Board Computer
+olimex_a20-olinuxino-lime2-emmc	sunxi/cortexa7	Olimex	A20-OLinuXino-LIME2 (eMMC)	1024	emmc	Single Board Computer
+olimex_a20-olinuxino-micro	sunxi/cortexa7	Olimex	A20-OLinuXino-MICRO	1024	4096	Single Board Computer
+olimex_a64-olinuxino-emmc	sunxi/cortexa53	Olimex	A64-Olinuxino (eMMC)	1024	emmc	Single Board Computer
+olinuxino_micro	mxs/generic	Olimex	OLinuXino Micro	1024	4096	Single Board Computer
+openembed_som7981	mediatek/filogic	OpenEmbed	SOM7981	512	256	Single Board Computer
+openfi_5pro	ramips/mt7621	OpenFi	5Pro	256	64	Travel Router
+openfi_6c	mediatek/filogic	OpenFi	6C	1024	256	Travel Router
+pakedge_wr-1	ipq40xx/generic	Pakedge	WR-1	256	32	WiFi Router
+phicomm_k3	bcm53xx/generic	PHICOMM	K3	512	128	WiFi Router
+planex_vr500	ramips/mt7621	Planex	VR500	256	64	Router
+plathome_openblocks-ax3-4	mvebu/cortexa9	Plat'Home	OpenBlocks AX3 (4 ports)	1024	128	Router
+qihoo_360t7	mediatek/filogic	Qihoo	360T7	256	128	WiFi Router
+qihoo_360t7-ubi	mediatek/filogic	Qihoo	360T7 (UBI)	256	128	WiFi Router
+qihoo_360v6	qualcommax/ipq60xx	Qihoo	360V6	512	128	WiFi Router
+qxwlan_e2600ac-c1	ipq40xx/generic	Qxwlan	E2600AC (C1)	256	32	WiFi Router
+radxa_cm3-io	rockchip/armv8	Radxa	CM3 IO	2048	emmc	Single Board Computer
+radxa_e20c	rockchip/armv8	Radxa	E20C	1024	emmc	Router
+radxa_e25	rockchip/armv8	Radxa	E25	2048	emmc	Single Board Computer
+radxa_e52c	rockchip/armv8	Radxa	E52C	2048	emmc	Single Board Computer
+radxa_rock-2a	rockchip/armv8	Radxa	ROCK 2A	1024	sd	Single Board Computer
+radxa_rock-2f	rockchip/armv8	Radxa	ROCK 2F	1024	sd	Single Board Computer
+radxa_rock-3a	rockchip/armv8	Radxa	ROCK 3A	4096	emmc	Single Board Computer
+radxa_rock-3b	rockchip/armv8	Radxa	ROCK 3B	2048	emmc	Single Board Computer
+radxa_rock-3c	rockchip/armv8	Radxa	ROCK 3C	2048	emmc	Single Board Computer
+radxa_rock-4c-plus	rockchip/armv8	Radxa	ROCK 4C+	4096	emmc	Single Board Computer
+radxa_rock-4se	rockchip/armv8	Radxa	ROCK 4SE	4096	emmc	Single Board Computer
+radxa_rock-pi-e	rockchip/armv8	Radxa	ROCK Pi E	1024	emmc	Single Board Computer
+radxa_rock-pi-e-v3	rockchip/armv8	Radxa	ROCK Pi E v3.0	512	emmc	Single Board Computer
+radxa_rock-pi-s	rockchip/armv8	Radxa	ROCK Pi S	256	emmc	Single Board Computer
+radxa_zero-3e	rockchip/armv8	Radxa	ZERO 3E	2048	sd	Single Board Computer
+radxa_zero-3w	rockchip/armv8	Radxa	ZERO 3W	2048	emmc	Single Board Computer
+raisecom_msg1500-x-00	ramips/mt7621	RAISECOM	MSG1500 (X.00)	256	128	WiFi Router
+roofull_beelink-x2	sunxi/cortexa7	Roofull	Beelink-X2	1024	emmc	other
+rostelecom_rt-fe-1a	ramips/mt7621	Rostelecom	RT-FE-1A	256	128	Router
+rostelecom_rt-sf-1	ramips/mt7621	Rostelecom	RT-SF-1	256	256	Router
+routerich_ax3000	mediatek/filogic	Routerich	AX3000	256	128	WiFi Router
+routerich_ax3000-ubootmod	mediatek/filogic	Routerich	AX3000 (OpenWrt U-Boot layout)	256	128	WiFi Router
+routerich_ax3000-v1	mediatek/filogic	Routerich	AX3000 (v1)	512	128	Router
+routerich_be7200	mediatek/filogic	Routerich	BE7200	1024	512	Router
+ruckus_r500	ath79/generic	Ruckus	R500	256	64	WiFi AP
+ruckus_zf7372	ath79/generic	Ruckus	ZoneFlex 7352/7372[-E/-U]	128	32	WiFi AP
+ruijie_rg-x60-pro	mediatek/filogic	Ruijie	RG-X60 Pro	512	128	WiFi Router
+sercomm_ad1018	bmips/bcm6328	Sercomm	AD1018	128	128	WiFi Router
+sercomm_h500-s-lowi	bmips/bcm63268	Sercomm	H500-s (lowi)	128	128	WiFi Router
+sercomm_h500-s-vfes	bmips/bcm63268	Sercomm	H500-s (vfes)	128	128	WiFi Router
+sercomm_shg2500	bmips/bcm63268	Sercomm	SHG2500	128	256	WiFi Router
+sercomm_na502	ramips/mt7621	Sercomm	NA502	256	128	other
+sercomm_na502s	ramips/mt7621	Sercomm	NA502S	256	128	other
+sim_simax1800t	ramips/mt7621	SIM	SIMAX1800T	256	128	WiFi Router
+sim_simax1800u	ramips/mt7621	SIM	SIMAX1800U	256	128	WiFi Router
+sinovoip_bpi-m2-berry	sunxi/cortexa7	Sinovoip	Banana Pi M2 Berry	1024	sd	Single Board Computer
+sinovoip_bpi-m2-ultra	sunxi/cortexa7	Sinovoip	Banana Pi M2 Ultra	2048	sd	Single Board Computer
+sinovoip_bpi-m2-plus	sunxi/cortexa7	Sinovoip	Banana Pi M2+	1024	8192	Single Board Computer
+sinovoip_bpi-m3	sunxi/cortexa7	Sinovoip	Banana Pi M3	2048	emmc	Single Board Computer
+sinovoip_bpi-p2-zero	sunxi/cortexa7	Sinovoip	Banana Pi P2 Zero	512	emmc	Single Board Computer
+sinovoip_bpi-r2-pro	rockchip/armv8	Sinovoip	Bananapi-R2 Pro	2048	emmc	Router
+skspruce_wia3300-20	ipq40xx/generic	SKSpruce	WIA3300-20	256	64	WiFi AP
+smartrg_sr400ac	bcm53xx/generic	SmartRG	SR400ac	256	32	WiFi Router
+snr_snr-cpe-ax2	mediatek/filogic	SNR	SNR-CPE-AX2	256	128	WiFi Router
+marvell_clearfog-gt-8k	mvebu/cortexa72	SolidRun	Clearfog (GT-8K)	1024	emmc	Router
+solidrun_clearfog-base-a1	mvebu/cortexa9	SolidRun	ClearFog Base	1024	sd	Router
+solidrun_clearfog-pro	mvebu/cortexa72	SolidRun	ClearFog Pro	1024	emmc	Router
+solidrun_clearfog-pro-a1	mvebu/cortexa9	SolidRun	ClearFog Pro	1024	emmc	Router
+solidrun_cubox-i	imx/cortexa9	SolidRun	CuBox-i	1024	sd	Single Board Computer
+sophos_red-15w-rev1	mpc85xx/p1010	Sophos	RED 15w (Rev.1)	128	128	WiFi Router
+spectrum_sax1v1k	qualcommax/ipq807x	Spectrum	SAX1V1K	2048	emmc	WiFi Router
+stm32mp135f-dk	stm32/stm32mp1	STMicroelectronics	STM32MP135F-DK	512	sd	Single Board Computer
+stm32mp157c-dk2	stm32/stm32mp1	STMicroelectronics	STM32MP157C-DK2	512	sd	Single Board Computer
+stm32mp157c-dk2-scmi	stm32/stm32mp1	STMicroelectronics	STM32MP157C-DK2 (SCMI)	512	sd	Single Board Computer
+technexion_imx7d-pico-pi	imx/cortexa7	TechNexion	PICO-PI-IMX7D	512	emmc	Single Board Computer
+teltonika_rut976	ramips/mt76x8	Teltonika	RUT976	128	32	WiFi Router
+ti_am335x-bone-black	omap/generic	Texas Instruments	AM335x BeagleBone Black	512	2048	Single Board Computer
+totolink_a8000ru	mediatek/mt7622	TOTOLINK	A8000RU	512	128	WiFi Router
+tplink_ad7200	ipq806x/generic	TP-Link	AD7200 (v1/v2)	512	32	WiFi Router
+tplink_archer-ax80-v1-eu	mediatek/filogic	TP-Link	Archer AX80 (v1 (EU))	512	128	WiFi Router
+tplink_archer-ax80-v1	mediatek/filogic	TP-Link	Archer AX80 (v1)	512	128	WiFi Router
+tplink_c2600	ipq806x/generic	TP-Link	Archer C2600 (v1)	512	32	WiFi Router
+tplink_be450	mediatek/filogic	TP-Link	BE450	512	128	WiFi Router
+tplink_deco-x80-5g	qualcommax/ipq807x	TP-Link	Deco X80-5G	512	128	WiFi Router
+tplink_eap610-outdoor	qualcommax/ipq60xx	TP-Link	EAP610-Outdoor	512	128	WiFi AP
+tplink_eap620hd-v1	qualcommax/ipq807x	TP-Link	EAP620 HD (v1)	1024	128	WiFi AP
+tplink_eap623od-hd-v1	qualcommax/ipq60xx	TP-Link	EAP623-Outdoor HD (v1)	1024	128	WiFi AP
+tplink_eap625-outdoor-hd-v1	qualcommax/ipq60xx	TP-Link	EAP625-Outdoor HD v1 and v1.6	512	128	WiFi AP
+tplink_eap660hd-v1	qualcommax/ipq807x	TP-Link	EAP660 HD (v1)	1024	128	WiFi AP
+tplink_eap683-lr	mediatek/filogic	TP-Link	EAP683-LR	1024	128	WiFi AP
+tplink_ec330-g5u-v1	ramips/mt7621	TP-Link	EC330-G5u (v1)	128	128	WiFi Router
+tplink_er605-v2	ramips/mt7621	TP-Link	ER605 (v2)	256	128	Router
+tplink_f65-v1	mediatek/filogic	TP-Link	F65 (v1)	512	128	WiFi AP
+tplink_fr365-v1	mediatek/filogic	TP-Link	FR365 (v1)	512	128	WiFi Router
+tplink_re6000xd	mediatek/filogic	TP-Link	RE6000XD	512	128	Range Extender
+tplink_tl-xdr4288	mediatek/filogic	TP-Link	TL-XDR4288	512	128	WiFi Router
+tplink_tl-xdr6086	mediatek/filogic	TP-Link	TL-XDR6086	512	128	WiFi Router
+tplink_tl-xdr6088	mediatek/filogic	TP-Link	TL-XDR6088	512	128	WiFi Router
+tplink_tl-xtr8488	mediatek/filogic	TP-Link	TL-XTR8488	1024	128	WiFi Router
+ubnt_edgerouter-x	ramips/mt7621	Ubiquiti	EdgeRouter X	256	256	Router
+ubnt_edgerouter-x-sfp	ramips/mt7621	Ubiquiti	EdgeRouter X SFP	256	256	Router
+unielec_u7623-02	mediatek/mt7623	UniElec	U7623-02	512	emmc	WiFi Router
+unielec_u7623-02-emmc-512m-legacy	mediatek/mt7623	UniElec	U7623-02 (eMMC/512MiB RAM (legacy image))	512	emmc	WiFi Router
+unielec_u7981-01-emmc	mediatek/filogic	UniElec	U7981-01 ((EMMC))	256	emmc	WiFi Router
+unielec_u7981-01-nand	mediatek/filogic	UniElec	U7981-01 ((NAND))	256	128	WiFi Router
+wavlink_wl-wn536ax6-a	mediatek/filogic	WAVLINK	WL-WN536AX6 (Rev a)	512	128	WiFi Router
+wavlink_wl-wn551x3	mediatek/filogic	WAVLINK	WL-WN551X3	256	128	WiFi Router
+widora_neo-32m	ramips/mt76x8	Widora	Widora-NEO (32M)	128	32	Single Board Computer
+wifire_s1500-nbn	ramips/mt7621	WiFire	S1500.NBN	128	128	WiFi Router
+wiznet_wizfi630s	ramips/mt76x8	WIZnet	WizFi630S	128	32	Single Board Computer
+wrtnode_wrtnode2p	ramips/mt76x8	WRTnode	WRTnode 2P	256	32	Single Board Computer
+wrtnode_wrtnode2r	ramips/mt76x8	WRTnode	WRTnode 2R	256	32	Single Board Computer
+xiaomi_ax3600	qualcommax/ipq807x	Xiaomi	AX3600	512	256	WiFi Router
+xiaomi_ax6000	qualcommax/ipq50xx	Xiaomi	AX6000	512	128	WiFi Router
+xiaomi_ax9000	qualcommax/ipq807x	Xiaomi	AX9000	1024	256	WiFi Router
+xiaomi_mi-router-3-pro	ramips/mt7621	Xiaomi	Mi Router 3 Pro	512	256	WiFi Router
+xiaomi_mi-router-ac2100	ramips/mt7621	Xiaomi	Mi Router AC2100	128	128	WiFi Router
+xiaomi_mi-router-ax3000t	mediatek/filogic	Xiaomi	Mi Router AX3000T	256	128	WiFi Router
+xiaomi_mi-router-ax3000t-ubootmod	mediatek/filogic	Xiaomi	Mi Router AX3000T (OpenWrt U-Boot layout)	256	128	WiFi Router
+xiaomi_mi-router-cr6606	ramips/mt7621	Xiaomi	Mi Router CR6606	256	128	WiFi Router
+xiaomi_mi-router-cr6608	ramips/mt7621	Xiaomi	Mi Router CR6608	256	128	WiFi Router
+xiaomi_mi-router-cr6609	ramips/mt7621	Xiaomi	Mi Router CR6609	256	128	WiFi Router
+xiaomi_mi-router-wr30u-ubootmod	mediatek/filogic	Xiaomi	Mi Router WR30U (OpenWrt U-Boot layout)	256	128	WiFi Router
+xiaomi_mi-router-wr30u-stock	mediatek/filogic	Xiaomi	Mi Router WR30U (stock layout)	256	128	WiFi Router
+xiaomi_redmi-router-ac2100	ramips/mt7621	Xiaomi	Redmi Router AC2100	128	128	WiFi Router
+xiaoyu_xy-c5	ramips/mt7621	XiaoYu	XY-C5	512	32	Router
+xunlong_orangepi-2	sunxi/cortexa7	Xunlong	Orange Pi 2	1024	sd	Single Board Computer
+xunlong_orangepi-one	sunxi/cortexa7	Xunlong	Orange Pi One	512	sd	Single Board Computer
+xunlong_orangepi-one-plus	sunxi/cortexa53	Xunlong	Orange Pi One Plus	1024	sd	Single Board Computer
+xunlong_orangepi-pc	sunxi/cortexa7	Xunlong	Orange Pi PC	1024	sd	Single Board Computer
+xunlong_orangepi-pc-plus	sunxi/cortexa7	Xunlong	Orange Pi PC Plus	1024	8192	Single Board Computer
+xunlong_orangepi-plus	sunxi/cortexa7	Xunlong	Orange Pi Plus	1024	8192	Single Board Computer
+xunlong_orangepi-zero	sunxi/cortexa7	Xunlong	Orange Pi Zero	256	sd	Single Board Computer
+xunlong_orangepi-zero3	sunxi/cortexa53	Xunlong	Orange Pi Zero 3	1024	sd	Single Board Computer
+yyets_le1	ipq40xx/generic	YYeTs	LE1	512	32	WiFi Router
+z-router_zr-2660	ramips/mt7621	Z-ROUTER	ZR-2660	256	128	WiFi Router
+zbtlink_zbt-z8102ax	mediatek/filogic	Zbtlink	ZBT-Z8102AX	1024	128	WiFi Router
+zbtlink_zbt-z8102ax-v2	mediatek/filogic	Zbtlink	ZBT-Z8102AX-V2	1024	128	WiFi Router
+zte_mf286d	ipq40xx/generic	ZTE	MF286D	256	128	WiFi Router
+zyxel_ex5601-t0-ubootmod	mediatek/filogic	Zyxel	EX5601-T0 ((OpenWrt U-Boot layout))	1024	512	WiFi Router
+zyxel_ex5601-t0-stock	mediatek/filogic	Zyxel	EX5601-T0 ((stock layout))	1024	512	WiFi Router
+zyxel_ex5700-telenor	mediatek/filogic	Zyxel	EX5700 (Telenor)	1024	512	WiFi Router
+zyxel_keenetic-extra-ii	ramips/mt76x8	Zyxel	Keenetic Extra II	128	32	WiFi Router
+zyxel_lte3301-plus	ramips/mt7621	Zyxel	LTE3301-PLUS	256	128	WiFi Router
+zyxel_lte5398-m904	ramips/mt7621	Zyxel	LTE5398-M904	256	128	WiFi Router
+zyxel_lte7490-m904	ramips/mt7621	Zyxel	LTE7490-M904	256	128	Router
+zyxel_nbg6617	ipq40xx/generic	Zyxel	NBG6617	256	32	WiFi Router
+zyxel_nr7101	ramips/mt7621	Zyxel	NR7101	256	128	Router
+zyxel_nwa50ax	ramips/mt7621	Zyxel	NWA50AX	256	128	WiFi AP
+zyxel_nwa50ax-pro	mediatek/filogic	Zyxel	NWA50AX Pro	512	256	WiFi AP
+zyxel_nwa55axe	ramips/mt7621	Zyxel	NWA55AXE	256	128	WiFi AP
+zyxel_scr50axe	qualcommax/ipq50xx	Zyxel	SCR50AXE	1024	256	WiFi Router
+zyxel_wsm20	ramips/mt7621	Zyxel	WSM20	256	128	WiFi Router
+zyxel_wx5600-t0-ubootmod	mediatek/filogic	Zyxel	WX5600-T0 ((OpenWrt U-Boot layout))	512	512	WiFi Router
+zyxel_nbg7815	qualcommax/ipq807x	Zyxel	NBG7815	1024	emmc	WiFi Router
+armsr_armv8	armsr/armv8	Software Router	generic	0	0	Software Router / VM
+armsr_armv7	armsr/armv7	Software Router	generic	0	0	Software Router / VM
+loongarch64_generic	loongarch64/generic	Software Router	LoongArch64	0	0	Software Router / VM
+x86_generic	x86/generic	Software Router	x86	0	0	Software Router / VM
+x86_64	x86/64	Software Router	x86/64	0	0	Software Router / VM
+x86_geode	x86/geode	Software Router	x86/Geode	0	0	Software Router / VM
+x86_legacy	x86/legacy	Software Router	x86/legacy	0	0	Software Router / VM

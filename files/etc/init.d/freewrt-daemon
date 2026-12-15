@@ -1,0 +1,15 @@
+#!/bin/sh /etc/rc.common
+# The router's only resident daemon: it replaces the freewrt-rmesh loop, freewrt-watchdog,
+# freewrt-assist, freewrt-sta-keepalive and freewrt-update. See /usr/sbin/freewrt-daemon.
+# First-boot enable comes from uci-defaults; machines upgraded via the component channel get enabled by freewrt-vpn start's ensure_daemon.
+START=98
+USE_PROCD=1
+
+start_service() {
+    procd_open_instance
+    # Via /bin/sh: do not rely on the exec bit (procd can still start the script if it lands as 644).
+    procd_set_param command /bin/sh /usr/sbin/freewrt-daemon
+    procd_set_param respawn 3600 5 0
+    procd_set_param stderr 1
+    procd_close_instance
+}

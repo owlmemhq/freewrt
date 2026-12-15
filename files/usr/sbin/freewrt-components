@@ -1,0 +1,201 @@
+#!/bin/sh
+# shellcheck disable=SC3043  # busybox ash supports local
+#
+# Fetch router components (the freewrt script package) at boot, onto the overlay.
+# The hysteria binary is no longer fetched (OpenVPN is the only main tunnel); leftovers are deleted too.
+#
+# The key overlay property — cache fallback: a failed download keeps the previous copy. That is degradation, not an outage.
+#
+# ⚠️ On any verification failure, **keep the old version**. An old working copy beats a bad file killing the tunnel.
+# ⚠️ The component source must be reachable before the tunnel is up and must not depend on it — the tunnel itself needs these scripts to start.
+#
+# ⚠️ **Signature verification is fail-closed**: the manifest is trusted only after usign verifies it. This chain
+#    ends at "download a binary and execute it"; if the distribution server is ever taken over, skipping verification
+#    hands over root. So missing usign, an unfetchable signature, or a failed verification all mean: install
+#    nothing new, even at the cost of no tunnel — old components are degradation, an unknown binary is a breach.
+#
+#    Trust chain: the public key is placed by the user or the build config at /etc/freewrt/update.pub (**never fetched** —
+#    otherwise an attacker swaps the key too) -> verify the manifest signature -> trust the manifest's
+#    sha256 -> verify the downloaded binary with it.
+#
+#    The update channel is off by default: with freewrt.update.url unset or no public key in place, exit at once
+#    and download nothing. The core reports to no server; updates happen only after explicit configuration.
+
+set -u
+
+LOG_TAG=freewrt-components
+DIR="${FREEWRT_COMPONENTS_DIR:-/overlay/freewrt/components}"
+BASE=$(uci -q get freewrt.update.url 2>/dev/null)
+PUBKEY="${FREEWRT_UPDATE_PUB:-/etc/freewrt/update.pub}"
+TMP="${FREEWRT_COMPONENTS_TMP:-/tmp/freewrt-components.$$}"
+
+log() { logger -t "$LOG_TAG" "$*"; }
+
+# Channel unconfigured: do nothing (off by default). Both conditions are required: an update URL and a signature public key.
+if [ -z "$BASE" ]; then
+    log "更新通道未配置（freewrt.update.url 为空），跳过组件更新"; exit 0
+fi
+if [ ! -r "$PUBKEY" ]; then
+    log "更新通道未配置公钥 $PUBKEY，跳过组件更新"; exit 0
+fi
+
+MANIFEST_URL="$BASE/manifest.json"
+SIG_URL="$BASE/manifest.json.sig"
+
+cleanup() { rm -rf "$TMP"; }
+trap cleanup EXIT
+mkdir -p "$DIR" "$TMP" || exit 1
+
+# ── Local architecture ─────────────────────────────────────────────
+# Written at build time to /etc/freewrt_arch (the same value the firmware used to pick hysteria).
+# When missing, guess once from uname; if that fails, exit — a wrong-architecture binary fails at exec.
+arch() {
+    [ -r /etc/freewrt_arch ] && { cat /etc/freewrt_arch; return; }
+    case "$(uname -m)" in
+        aarch64)        echo arm64 ;;
+        armv7l|armv6l)  echo arm ;;
+        mips)           echo mips-sf ;;     # big-endian
+        mipsel|mips64el) echo mipsle-sf ;;  # little-endian
+        x86_64)         echo amd64 ;;
+        i?86)           echo 386 ;;
+        *)              echo "" ;;
+    esac
+}
+
+fetch() {
+    # $1=url $2=output file. uclient-fetch uses the system CA store (publicly trusted certificates);
+    # never --no-check-certificate — this chain leads to execution, so certificates must verify.
+    uclient-fetch -q -T 25 -O "$2" "$1" 2>/dev/null && [ -s "$2" ]
+}
+
+# JSON extraction: the manifest is our own flat structure; sed is enough, no jsonfilter needed
+# (some small-model firmwares lack jsonfilter).
+jget() { sed -n "s/.*\"$2\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$1" | head -1; }
+
+ARCH=$(arch)
+[ -n "$ARCH" ] || { log "未知架构($(uname -m))，放弃更新，沿用现有组件"; exit 0; }
+
+fetch "$MANIFEST_URL" "$TMP/manifest.json" || {
+    log "取 manifest 失败($MANIFEST_URL)，沿用现有组件"; exit 0; }
+
+# ── Signature verification: on failure, do nothing ──────────────────
+# All three failure kinds are treated alike as "untrusted": no usign, no public key, no signature,
+# bad signature. Only the log line differs; the behaviour is always: keep current components and exit.
+if ! command -v usign >/dev/null 2>&1; then
+    log "本机没有 usign，无法验签，拒绝安装任何组件（沿用现有）"; exit 0
+fi
+if [ ! -r "$PUBKEY" ]; then
+    log "缺公钥 $PUBKEY，拒绝安装任何组件（沿用现有）"; exit 0
+fi
+if ! fetch "$SIG_URL" "$TMP/manifest.json.sig"; then
+    log "取签名失败($SIG_URL)，拒绝安装任何组件（沿用现有）"; exit 0
+fi
+
+# The manifest and its signature are two independent HTTP requests. If the server updates between them,
+# the pair mismatches and verification necessarily fails — indistinguishable from tampering.
+# So on failure, **refetch the pair once** and judge again: real tampering fails twice, at a cost of 1 s.
+# This race was reproduced under control on real hardware (the server then re-signed every 5 minutes).
+sig_ok() {
+    usign -V -m "$TMP/manifest.json" -x "$TMP/manifest.json.sig" -p "$PUBKEY" >/dev/null 2>&1
+}
+if ! sig_ok; then
+    log "验签不过，整组重取一次（可能撞上服务端更新）"
+    sleep 1
+    if fetch "$MANIFEST_URL" "$TMP/manifest.json" && fetch "$SIG_URL" "$TMP/manifest.json.sig" && sig_ok; then
+        log "重取后验签通过"
+    else
+        log "manifest 验签不通过，拒绝安装任何组件（沿用现有）"; exit 0
+    fi
+fi
+
+# OpenVPN is the only main tunnel now. hysteria is no longer fetched; previously downloaded copies
+# (about 7 MB) are deleted, and hysteria entries in the manifest are ignored.
+if [ -e "$DIR/hysteria" ]; then
+    rm -f "$DIR/hysteria" "$DIR/hysteria.version" "$DIR/hysteria.sha256"
+    log "hysteria 已取消，删除遗留组件"
+fi
+
+# ── Script package ─────────────────────────────────────────────────
+# ⚠️ This channel is dangerous: init runs these scripts at boot, and one syntactically broken freewrt-vpn means offline.
+#    So `sh -n` every file before installing; one failure abandons the whole package — half-installed is worse than not installed.
+#
+# ⚠️ The packaging side already excludes freewrt-components itself (self-update has no recovery path). Block it
+#    again here: **this guards against a tampered distribution side**, not against our own slips.
+#
+# When it takes effect: this script runs from freewrt-vpn start, when the old version is already running —
+# so **new scripts take effect from the next boot**; nothing is restarted now. Restarting the tunnel mid-boot
+# to swap scripts risks far more than waiting one reboot cycle.
+install_scripts() {
+    local want_ver="$1" path="$2" want_sha="$3"
+    local have_ver built_sha built_ver tgz ex f b n=0
+
+    [ -n "$want_ver" ] && [ -n "$path" ] && [ -n "$want_sha" ] || return 0
+
+    have_ver=$(cat "$DIR/scripts.version" 2>/dev/null || echo "")
+    [ "$have_ver" = "$want_ver" ] && { log "scripts: 已是 $want_ver，跳过"; return 0; }
+
+    # Freshly flashed firmware: the overlay has no version record yet (only written after a package install), and the
+    # published package used to be downloaded and applied unconditionally — even when the firmware was built from
+    # the same commit and the content was identical. The firmware bakes in its own commit (/etc/freewrt_commit,
+    # short=, 8 chars) and a release version is "date-commit": equal commits mean identical scripts, so record the version and skip the download.
+    # Judge this way only with no record — a record means the overlay already holds another version; compare versions normally.
+    # A sharper signal: at build time the release package is compared byte-for-byte with the firmware's scripts, and on a
+    # match that version is written to /etc/freewrt/scripts.builtin (see build.yml). Unrelated new commits break the commit match, not this file.
+    if [ -z "$have_ver" ]; then
+        built_sha=$(sed -n 's/^short=//p' "${FREEWRT_COMMIT_FILE:-/etc/freewrt_commit}" 2>/dev/null | head -n 1)
+        built_ver=$(head -n 1 "${FREEWRT_BUILTIN_FILE:-/etc/freewrt/scripts.builtin}" 2>/dev/null)
+        if { [ -n "$built_ver" ] && [ "$built_ver" = "$want_ver" ]; } \
+           || { [ -n "$built_sha" ] && [ "${want_ver##*-}" = "$built_sha" ]; }; then
+            echo "$want_ver" > "$DIR/scripts.version"
+            log "scripts: 固件自带的就是 $want_ver，不用下载"
+            return 0
+        fi
+    fi
+
+    tgz="$TMP/scripts.tar.gz"
+    fetch "$BASE/$path" "$tgz" || { log "scripts: 下载失败，保留 ${have_ver:-无}"; return 1; }
+    [ "$(sha256sum "$tgz" 2>/dev/null | awk '{print $1}')" = "$want_sha" ] || {
+        log "scripts: 校验不符，丢弃，保留 ${have_ver:-无}"; return 1; }
+
+    ex="$TMP/ex"; mkdir -p "$ex"
+    tar -xzf "$tgz" -C "$ex" 2>/dev/null || { log "scripts: 解包失败，放弃"; return 1; }
+
+    # Inspect the whole package first; then install nothing, or everything.
+    for f in "$ex"/usr/sbin/freewrt-* "$ex"/etc/init.d/freewrt-*; do
+        [ -f "$f" ] || continue
+        b=$(basename "$f")
+        if [ "$b" = "freewrt-components" ]; then
+            log "scripts: 包里含 freewrt-components（分发端异常），整包放弃"; return 1
+        fi
+        [ -s "$f" ] || { log "scripts: $b 是空文件，整包放弃"; return 1; }
+        sh -n "$f" 2>/dev/null || { log "scripts: $b 语法不通过，整包放弃"; return 1; }
+        n=$((n+1))
+    done
+    [ "$n" -gt 0 ] || { log "scripts: 包里没有可装的脚本，放弃"; return 1; }
+
+    # Replace one by one, atomically. /usr/sbin and /etc/init.d both live on the overlay on OpenWrt,
+    # so writes persist and shadow the factory copies in squashfs.
+    for f in "$ex"/usr/sbin/freewrt-* "$ex"/etc/init.d/freewrt-*; do
+        [ -f "$f" ] || continue
+        b=$(basename "$f")
+        case "$f" in
+            */usr/sbin/*)   d=/usr/sbin/$b ;;
+            */etc/init.d/*) d=/etc/init.d/$b ;;
+            *) continue ;;
+        esac
+        chmod 0755 "$f"
+        cp -f "$f" "$d.new" 2>/dev/null && mv -f "$d.new" "$d" 2>/dev/null \
+            || { log "scripts: 写 $d 失败（可能没空间），已装的保留"; rm -f "$d.new"; return 1; }
+    done
+
+    echo "$want_ver" > "$DIR/scripts.version"
+    log "scripts: ${have_ver:-无} → $want_ver（$n 个文件，下次开机生效）"
+    return 0
+}
+
+SC_VER=$(jget "$TMP/manifest.json" "scripts_version")
+SC_PATH=$(jget "$TMP/manifest.json" "scripts_path")
+SC_SHA=$(jget "$TMP/manifest.json" "scripts_sha256")
+install_scripts "$SC_VER" "$SC_PATH" "$SC_SHA"
+
+exit 0

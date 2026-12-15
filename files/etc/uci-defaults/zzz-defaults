@@ -1,0 +1,256 @@
+#!/bin/sh
+
+# dnsmasq ujail-mount fix: /etc/dnsmasq.conf ships a `conf-dir=/etc/dnsmasq.d/`
+# directive (OpenWrt default), and procd's ujail tries to bind-mount that
+# directory into the dnsmasq jail. If the directory is missing at first boot
+# (sysupgrade or fresh flash with no overlay yet), the mount fails and dnsmasq
+# fatals with "cannot access directory /etc/dnsmasq.d/" → procd crash loop →
+# DHCP/DNS dark. Pre-create the directory so the mount always succeeds.
+mkdir -p /etc/dnsmasq.d
+
+# Flow offloading INCOMPATIBLE with our fwmark-based split-tunnel routing.
+# Field repro 2026-05-23 on WRT3200ACM: LAN clients couldn't load any CN
+# site over HTTPS (TCP connect OK, TLS ServerHello timeout). conntrack
+# table was empty for LAN flows — flow offload's fast path bypasses both
+# conntrack tracking and policy routing (`fwmark 0x200 → table 100`),
+# so packets going via mark-routed path didn't get reverse-translated on
+# return. Router-local traffic worked fine (uses OUTPUT chain, different
+# path), masking the bug. Forcibly disable on every uci-defaults run.
+#
+# Trade-off: NAT for LAN→WAN runs in software, CPU peaks ~200 Mbps with
+# heavy multi-stream loads on mt7621-class boxes. Acceptable cost for
+# correctness; can be re-enabled per-deployment once an offload variant
+# that respects fwmark policies ships in upstream OpenWrt.
+uci set firewall.@defaults[0].flow_offloading='0'
+uci set firewall.@defaults[0].flow_offloading_hw='0'
+uci commit firewall
+
+# Force LAN clients through the router's dnsmasq. Any LAN packet with
+# dport 53 (v4+v6, TCP+UDP) is DNAT'd back to the router regardless of the
+# address the client aimed at.
+#
+# Field repro 2026-08-17 on a live router: hysteria's log was flooded with
+# SOCKS5 dial timeouts, concentrated on a handful of repeating addresses
+# (185.45.5.35 ×110, 104.244.42.197 ×72, 157.240.7.20 ×67, 69.171.235.22 ×40).
+# Those IPs sit inside Facebook's/Twitter's real prefixes but are blackholed —
+# unreachable from clean networks too (verified from the DE and JP nodes,
+# while freshly-resolved addresses connected fine from the same boxes).
+# So the exit nodes, the tunnel and the router's own dnsmasq were all healthy;
+# the clients were handing the tunnel poisoned or long-stale addresses they
+# had resolved themselves. conntrack confirmed a LAN host querying
+# 114.114.114.114 directly, bypassing dnsmasq entirely.
+#
+# The user-visible symptom is the worst kind: VPN connected, server side
+# clean, yet Facebook/Twitter won't load — and nothing in our logs points at
+# the client's resolver.
+#
+# Limitation: this only catches plaintext DNS. DoH (443) still slips past,
+# so a client with "Private DNS" or a hardcoded DoH endpoint can still poison
+# itself. Blocking DoH endpoints is a heavier hammer (breaks legitimate apps)
+# and is deliberately not done here.
+#
+# Named section rather than @redirect[-1] so re-running uci-defaults
+# (sysupgrade keeping config) replaces the rule instead of stacking copies.
+uci -q delete firewall.force_dns
+uci set firewall.force_dns=redirect
+uci set firewall.force_dns.name='Force-DNS'
+uci set firewall.force_dns.src='lan'
+uci set firewall.force_dns.proto='tcp udp'
+uci set firewall.force_dns.src_dport='53'
+uci set firewall.force_dns.dest_port='53'
+uci set firewall.force_dns.target='DNAT'
+uci set firewall.force_dns.family='any'
+uci commit firewall
+
+# Set hostname
+uci set system.@system[0].hostname='freewrt'
+uci commit system
+
+# Root password: deliberately not set, exactly like stock OpenWrt. The
+# provider page in LuCI warns until the user sets one (System >
+# Administration). A shared or guessable default password on an
+# internet-facing router would be a standing invitation.
+#
+# Wi-Fi key: random per device (16 chars from /dev/urandom), same key on
+# every band. It is shown on the LuCI provider page after logging in over
+# Ethernet, and can be changed under Network > Wireless. Random-but-shown
+# beats both a shared default (anyone who knows the firmware knows the
+# key) and Wi-Fi off (a travel router you cannot join wirelessly out of
+# the box is a support call).
+WIFI_KEY=""
+while [ ${#WIFI_KEY} -lt 16 ]; do
+    WIFI_KEY="${WIFI_KEY}$(head -c 64 /dev/urandom | tr -dc 'A-Za-z0-9')"
+done
+WIFI_KEY=$(printf '%s' "$WIFI_KEY" | cut -c1-16)
+
+# Set LAN IP
+uci set network.lan.ipaddr='192.168.11.1'
+uci set network.lan.netmask='255.255.255.0'
+# peerdns=1 so netifd writes ISP-provided DNS into /tmp/resolv.conf*.auto.
+# dnsmasq still stays noresolv=1 (configure_dns is single source of truth
+# for the LAN upstream); this just makes ISP DNS *available* for scenarios
+# that need it (VPN-down fallback, overseas-router + non-CN-server).
+uci set network.wan.peerdns='1'
+uci -q delete network.wan.dns
+uci commit network
+
+# The LAN never has IPv6: no LAN6, no ULA, no RA/DHCPv6 (odhcpd is not
+# installed). LAN devices are IPv4-only and all enter the tunnel; otherwise
+# region-locked services would see the real v6 address and bypass the
+# IPv4-based split. WAN IPv6 (the router itself reaching servers) is
+# handled by freewrt-wan-ipv6, see below.
+uci -q delete network.globals.ula_prefix
+uci set network.lan.ipv6='0'
+uci set network.lan.delegate='0'
+uci commit network
+
+uci set dhcp.lan.ra='disabled'
+uci set dhcp.lan.dhcpv6='disabled'
+uci set dhcp.lan.ndp='disabled'
+uci -q delete dhcp.lan.ra_slaac
+uci -q delete dhcp.lan.ra_flags
+uci set dhcp.odhcpd.maindhcp='0'
+
+# DNS policy at first-boot: WAN DHCP-learned DNS only. freewrt-vpn is the
+# single authority that switches dnsmasq upstream (configure_dns points
+# at the tunnel-side DNS resolver once the VPN is up; teardown falls
+# back to a pinned WAN DNS).
+#
+# Pre-VPN: WAN DHCP DNS resolves freewrt-vpn's bootstrap targets. Once
+# the tunnel is established, dnsmasq forwards to the resolver at the far
+# end of the tunnel, avoiding DNS interception on the local network
+# entirely.
+#
+# With noresolv unset + no explicit server here, dnsmasq reads
+# /tmp/resolv.conf.d/resolv.conf.auto (populated by WAN DHCP because
+# peerdns=1 is set above). Name resolution works from the moment the
+# WAN link is up, regardless of VPN state.
+uci -q delete dhcp.@dnsmasq[0].noresolv
+uci -q delete dhcp.@dnsmasq[0].resolvfile
+# Belt-and-braces: even with LAN IPv6 disabled, don't serve AAAA to clients
+# (a device that enables IPv6 manually still shouldn't get geo-leak AAAA).
+# Keep filter_aaaa=1 even with WAN IPv6 on: the router itself then only
+# resolves A records through dnsmasq, so every by-name connection (provider
+# API, components, detection) naturally stays on IPv4. OpenVPN v6 remotes
+# use literal addresses; freewrt-vpn asks the WAN DNS for AAAA directly and
+# is unaffected.
+uci set dhcp.@dnsmasq[0].filter_aaaa='1'
+# 10k cache floors first-query-fail impact: with only 150 (OpenWrt default)
+# any DNS-miss burst starves the cache before repeat queries can land.
+# 10k entries ≈ 8 MB extra dnsmasq RSS — acceptable on 128 MB routers.
+uci set dhcp.@dnsmasq[0].cachesize='10000'
+# Silence per-DHCPACK/REQUEST log lines. Misbehaving clients (Android TV
+# boxes with residential-proxy SDKs) can DHCPREQUEST every 3s; with
+# default logging that's 1200 syslog writes/hour per client and
+# perceptible CPU load on MT7628. DHCP-level errors still log.
+uci set dhcp.@dnsmasq[0].quietdhcp='1'
+# DO NOT set dhcp.@dnsmasq[0].server at first-boot — that would override
+# WAN DHCP DNS before freewrt-vpn can swap to the tunnel-side resolver
+# (which itself requires the tunnel to be up to be reachable).
+# freewrt-vpn owns the server list at runtime.
+uci -q delete dhcp.@dnsmasq[0].server
+uci commit dhcp
+
+# WAN gets IPv6, the LAN stays IPv4-only. The same freewrt-wan-ipv6 code
+# writes the config here and migrates existing routers at boot (wan6 =
+# dhcpv6 following wan, reqprefix no, reqaddress try, peerdns 0; br-lan
+# device ipv6=0; wan6 in the wan zone; all v6 forwarding denied). Switch:
+# uci freewrt.vpn.wan_ipv6 (default on; 0 restores the old whole-box
+# 99-disable-ipv6.conf). This only writes config; runtime parts (v6 egress
+# allowlist) are added later in the same boot by freewrt-vpn boot() calling
+# `freewrt-wan-ipv6 apply`.
+[ -f /usr/sbin/freewrt-wan-ipv6 ] && /bin/sh /usr/sbin/freewrt-wan-ipv6 config
+
+# Stop/disable odhcpd — no RA, no DHCPv6, nothing
+/etc/init.d/odhcpd disable 2>/dev/null
+/etc/init.d/odhcpd stop 2>/dev/null
+
+# Force generate wireless config if not exists
+[ ! -f /etc/config/wireless ] && wifi detect > /etc/config/wireless
+
+# Wait for wireless config to be generated
+sleep 2
+
+# Enable all radios + per-band tuning.
+#  noscan=1  (2.4G only) skip HT40 coexistence scan — weak SoCs (MT7628) would
+#            otherwise fall back to HT20 whenever any neighbor AP is seen.
+#  htmode=HT40 (2.4G only) force 40 MHz channel width for 2× throughput.
+#            Without this, wifi-detect on some chipsets defaults to HT20.
+#            On 5G we leave htmode untouched (VHT80 / HE80 defaults are fine).
+#            noscan + HT40 pair cleanly: 40 MHz stays sticky even with noisy
+#            neighbors (a single-AP site on ch1 with a neighbour on ch11 — no
+#            real coexistence to yield to).
+for radio in $(uci show wireless | grep "=wifi-device" | sed 's/.*\.//' | sed 's/=.*//'); do
+    uci set wireless.${radio}.disabled='0'
+    band=$(uci -q get wireless.${radio}.band)
+    if [ "$band" = "2g" ]; then
+        # ch6 + HT20 — verified in field as workaround for an STB that
+        # would associate on ch1 + HT40 but never respond to IP-layer
+        # probes (ping 100% loss while STA appears authorized + signal
+        # good). Switching to ch6 HT20 with no forced noscan recovered
+        # the STB to 0% loss within seconds. Suspect: mt76 driver
+        # behavior on MT7628AN with HT40 secondary channel + this
+        # specific STB chipset; stock router firmware (closed-source
+        # MTK driver) does not have this issue.
+        # ch6 was picked over auto so multi-router rollouts get a
+        # consistent default — if you have neighbor APs on ch6, change
+        # to ch11 manually via LuCI per-site.
+        uci set wireless.${radio}.channel='6'
+        uci set wireless.${radio}.htmode='HT20'
+        uci -q delete wireless.${radio}.noscan
+    fi
+done
+
+# Configure all wifi-iface.
+# Stability tweaks learned the hard way on MT7628 (GL-MT300N-V2) @ ch1:
+# Android TVs + weak 2.4G radios cycled every ~15 min (beacon-loss roam),
+# and channel busy time was dominated by 1 Mbps mgmt/broadcast frames.
+# Applied universally — all safe no-op on healthy setups.
+#  disassoc_low_ack=0      don't kick STA on low ACK (false-positive on weak SNR)
+#  max_inactivity=600      raise hostapd idle timeout from 300s default
+#  skip_inactivity_poll=1  don't send null-data poll (triggers re-auth on some TVs)
+#  wpa_group_rekey=86400   GTK rekey 10min→24h (reduces handshake churn)
+#  basic_rate 6/12/24 Mbps drop 11b legacy (1/2/5.5/11). Frees ~15% airtime on
+#                          2.4G from management frames; no-op on 5G (no 11b).
+#  mcast_rate=24000        broadcasts/multicasts at 24 Mbps instead of 1 Mbps.
+#                          Every beacon, DHCP ACK, ARP reply saves 24× airtime.
+for iface in $(uci show wireless | grep "=wifi-iface" | sed 's/.*\.//' | sed 's/=.*//'); do
+    # uci-defaults re-runs after a sysupgrade that keeps settings, so only
+    # set SSID/key when the iface has no key yet (fresh flash) or still
+    # carries the old shared default, where SSID and key were both the
+    # same site domain. A key the user chose must survive upgrades.
+    cur_key=$(uci -q get wireless.${iface}.key)
+    cur_ssid=$(uci -q get wireless.${iface}.ssid)
+    if [ -z "$cur_key" ] || { [ "$cur_key" = "$cur_ssid" ] && case "$cur_ssid" in *.*) true;; *) false;; esac; }; then
+        uci set wireless.${iface}.ssid='freewrt'
+        uci set wireless.${iface}.encryption='psk2'
+        uci set wireless.${iface}.key="${WIFI_KEY}"
+    fi
+    uci set wireless.${iface}.disabled='0'
+    # IMPORTANT: keep hostapd defaults for everything else.
+    # We previously layered an aggressive "no-kick" suite (uapsd=0,
+    # wpa_group_rekey=0, max_inactivity=31536000, mcast_rate=24M,
+    # basic_rate forced 6/12/24, disassoc_low_ack=0, skip_inactivity_poll=1,
+    # ieee80211r/k/v=0) intending to keep STBs from being kicked. In the
+    # field this CAUSED a TV box to drop into a deep-sleep state from
+    # which deauth, MAC-ban, ARP flush, lease delete, and radio cycle
+    # all failed to wake it. Stock router firmware (with default values)
+    # does not have this problem. Reverting to hostapd defaults restored
+    # the TV to 0% packet loss within seconds.
+    #
+    # Most-likely culprits (root cause not isolated; reverting all):
+    #   uapsd=0              STB couldn't negotiate PS handshake → unilateral sleep
+    #   mcast_rate=24M       STB missed broadcasts (GTK rekey, ARP, beacon)
+    #   wpa_group_rekey=0    PTK/GTK state drift after long sessions
+    #
+    # Do not re-add these knobs without a reproducible bench test.
+done
+
+# Commit and bring up WiFi
+uci commit wireless
+wifi up
+
+# Reload network
+/etc/init.d/network reload
+
+exit 0

@@ -1,0 +1,10 @@
+# Firmware build output (Image Builder runs locally)
+*.img
+*.img.gz
+*.bin
+*.tar.gz
+
+# Editor and OS noise
+.DS_Store
+*.swp
+*~

@@ -1,0 +1,58 @@
+#!/bin/sh
+# freewrt-provider: load the provider configured in UCI and call one of its functions (interface: docs/provider.md).
+#
+# Usage: freewrt-provider <function> [args]
+# The exit code is the function's own. When the provider file is missing or the function is undefined,
+# defaults apply per function, so callers never have to probe support first:
+#   provider_ready  -> 1 (not ready)
+#   provider_ovpn   -> 1 (failed, OUT untouched)
+#   provider_check  -> 2 (temporary failure, keep running)
+#   other optional functions -> 0, no output (= unsupported)
+# Unknown function name -> 2.
+#
+# Provider names must match [a-zA-Z0-9_-]: the name goes into a file path, so slashes or dots are refused
+# outright, lest a tampered UCI value like ../../ source an arbitrary file.
+
+PROVIDER_DIR="${FREEWRT_PROVIDER_DIR:-/usr/lib/freewrt/provider}"
+
+name=$(uci -q get freewrt.main.provider 2>/dev/null)
+[ -n "$name" ] || name=manual
+case "$name" in
+    *[!a-zA-Z0-9_-]*|'')
+        logger -t freewrt-provider "服务商名不合法（只认字母数字下划线连字符）：$name"
+        exit 1
+        ;;
+esac
+
+fn="$1"
+# Accept both spellings: `freewrt-provider mesh` and `freewrt-provider provider_mesh` (mesh and LuCI callers differ).
+case "$fn" in
+    ready|ovpn|check|mesh|regions|status|logout) fn="provider_$fn" ;;
+esac
+case "$fn" in
+    provider_ready|provider_ovpn|provider_check|provider_mesh|provider_regions|provider_status|provider_logout) ;;
+    *)
+        echo "用法: $0 provider_ready|provider_ovpn OUT|provider_check|provider_mesh|provider_regions|provider_status|provider_logout" >&2
+        exit 2
+        ;;
+esac
+shift
+
+missing() {
+    case "$fn" in
+        provider_ready|provider_ovpn) exit 1 ;;
+        provider_check) exit 2 ;;
+        *) exit 0 ;;
+    esac
+}
+
+file="$PROVIDER_DIR/$name.sh"
+if [ ! -r "$file" ]; then
+    logger -t freewrt-provider "服务商文件不存在：$file（provider=$name），按未就绪处理"
+    missing
+fi
+
+# shellcheck disable=SC1090  # path comes from UCI; static analysis cannot follow it
+. "$file"
+type "$fn" >/dev/null 2>&1 || missing
+"$fn" "$@"

@@ -1,0 +1,25 @@
+# Extra diagnostic tools preinstalled in the full size tier (size=full).
+# The small tier does not use this file and stays minimal.
+#
+# Each of these is here because the busybox equivalent was not enough while
+# diagnosing a real router:
+#   tcpdump        common.txt has tcpdump-mini (limited capture filters);
+#                  both provide /usr/sbin/tcpdump and conflict, so mini is
+#                  explicitly removed before adding the full one
+#   ss             busybox ss has no -p (does not show process names)
+#   coreutils-timeout  busybox has no timeout command
+#   openssh-client provides scp/ssh clients for moving files to the router
+#   curl           uclient-fetch error messages are too coarse to diagnose with
+#   ip-full        busybox ip lacks some subcommands and output fields
+#   strace         for intermittent syscall-level failures nft counters cannot explain
+#   diffutils      busybox has no diff
+
+-tcpdump-mini
+tcpdump
+ss
+coreutils-timeout
+openssh-client
+curl
+ip-full
+strace
+diffutils

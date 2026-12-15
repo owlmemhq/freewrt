@@ -1,0 +1,137 @@
+#!/bin/sh
+# Fetch country-specific IP ranges from public sources. Sources are
+# configurable in UCI (freewrt.lists.*); defaults are public upstreams:
+#   country_ips_url  per-country CIDR list, %s = country code
+#                    (default: ipdeny aggregated zones)
+#   apnic_url        APNIC delegated stats, used as fallback
+# A failed or implausible fetch keeps the existing on-disk copy.
+
+CONF_DIR="${FREEWRT_COUNTRY_IPS_DIR:-/etc/freewrt/country-ips}"
+COUNTRY_FILE="$CONF_DIR/country.conf"
+LOCK_FILE="/var/lock/freewrt-ips.lock"
+LOG_FILE="/var/log/freewrt-ips.log"
+
+log() {
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1" >> "$LOG_FILE"
+}
+
+mkdir -p "$CONF_DIR"
+
+get_ips_apnic() {
+    local country=$1
+    local url="${FREEWRT_APNIC_URL:-$(uci -q get freewrt.lists.apnic_url 2>/dev/null)}"
+    [ -n "$url" ] || url="https://ftp.apnic.net/public/releases/current/legacy-apnic/delegated-apnic-latest"
+    local temp_file="/tmp/apnic-ips.$$"
+    
+    log "Fetching APNIC data for country: $country"
+    
+    if [ -f "$LOCK_FILE" ]; then
+        lock_age=$(($(date +%s) - $(stat -c %Y "$LOCK_FILE" 2>/dev/null || echo 0)))
+        if [ "$lock_age" -lt 300 ]; then
+            log "Another process is running, skipping"
+            return 1
+        fi
+    fi
+    
+    touch "$LOCK_FILE"
+    
+    if ! wget -q -O "$temp_file" --timeout=60 "$url" 2>/dev/null && \
+       ! curl -s --max-time 60 "$url" -o "$temp_file" 2>/dev/null; then
+        log "Failed to download APNIC data"
+        rm -f "$temp_file" "$LOCK_FILE"
+        return 1
+    fi
+    
+    grep "|$country|" "$temp_file" | awk -F'|' '$3 == "ipv4" {print $4 "/" int(32-log($5)/log(2))}' > "$temp_file.cidrs"
+
+    # Sanity: never replace a good copy with an empty/implausible one.
+    if [ "$(grep -cE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+' "$temp_file.cidrs")" -lt 10 ]; then
+        log "APNIC data for $country failed sanity check, keeping existing"
+        rm -f "$temp_file" "$temp_file.cidrs" "$LOCK_FILE"
+        return 1
+    fi
+    mv "$temp_file.cidrs" "$CONF_DIR/$country.txt"
+
+    rm -f "$temp_file" "$LOCK_FILE"
+    
+    count=$(wc -l < "$CONF_DIR/$country.txt" 2>/dev/null || echo 0)
+    log "Downloaded $count IP ranges for $country"
+    return 0
+}
+
+get_ips_ipdeny() {
+    local country=$1
+    local tmpl="${FREEWRT_COUNTRY_IPS_URL:-$(uci -q get freewrt.lists.country_ips_url 2>/dev/null)}"
+    [ -n "$tmpl" ] || tmpl="https://www.ipdeny.com/ipblocks/data/aggregated/%s-aggregated.zone"
+    local url=$(printf "$tmpl" "$country")
+    local temp_file="/tmp/ipdeny-$country.$$"
+    
+    log "Fetching ipdeny data for country: $country"
+    
+    if ! wget -q -O "$temp_file" --timeout=30 "$url" 2>/dev/null && \
+       ! curl -s --max-time 30 -L "$url" -o "$temp_file" 2>/dev/null; then
+        log "Failed to download ipdeny data for $country"
+        rm -f "$temp_file"
+        return 1
+    fi
+    
+    # Sanity: require CIDR-looking lines before replacing the old copy.
+    if [ "$(grep -cE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+' "$temp_file")" -lt 10 ]; then
+        log "Country list for $country failed sanity check, keeping existing"
+        rm -f "$temp_file"
+        return 1
+    fi
+    mv "$temp_file" "$CONF_DIR/$country.txt"
+
+    count=$(wc -l < "$CONF_DIR/$country.txt" 2>/dev/null || echo 0)
+    log "Downloaded $count IP ranges for $country"
+    return 0
+}
+
+update_country_ips() {
+    local country=$1
+    
+    if ! get_ips_ipdeny "$country"; then
+        get_ips_apnic "$country"
+    fi
+}
+
+save_current_country() {
+    local country=$1
+    echo "$country" > "$CONF_DIR/current_country"
+    log "Set current country to: $country"
+}
+
+get_current_country() {
+    cat "$CONF_DIR/current_country" 2>/dev/null || echo "cn"
+}
+
+case "$1" in
+    update)
+        country="${2:-$(get_current_country)}"
+        update_country_ips "$country"
+        ;;
+    set-country)
+        if [ -z "$2" ]; then
+            echo "Usage: $0 set-country <country_code>"
+            echo "Country codes: cn, jp, us, kr, hk, tw, sg, my, th, vn, id, ph, in, pk, bd, ae, sa, tr, ru, ua, kz, mm, kh, la, np, bt"
+            exit 1
+        fi
+        save_current_country "$2"
+        update_country_ips "$2"
+        ;;
+    get-country)
+        get_current_country
+        ;;
+    list)
+        ls -la "$CONF_DIR"/*.txt 2>/dev/null | awk '{print $9, $5}'
+        ;;
+    count)
+        country="${2:-$(get_current_country)}"
+        wc -l < "$CONF_DIR/$country.txt" 2>/dev/null || echo "0"
+        ;;
+    *)
+        echo "Usage: $0 {update|set-country|get-country|list|count} [country_code]"
+        exit 1
+        ;;
+esac

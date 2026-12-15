@@ -1,0 +1,634 @@
+#!/bin/sh
+# EasyTier mesh agent. Mesh settings (network name, secret, peers, address,
+# exit capability) come only from the `freewrt-provider mesh` JSON (see
+# docs/provider.md): no output from the provider means mesh is off. The
+# manual provider builds that JSON from UCI freewrt.mesh.*; an operator
+# provider may add optional extension fields profile (lite/full), secure
+# and exit_limits, which the core does not depend on.
+#
+# Subcommands: peers | v6 on|off | hop on|off | fw | resolve | field <path> | secure | tick | loop
+# The tick entry point is called by freewrt-daemon every 30 s; do not rename
+# it or change its arguments.
+#
+# umask 077: everything this script writes (runtime files under $RUN) may
+# contain the secret and must never be world-readable. umask makes files
+# safe at creation, unlike chmod-after-write with its brief readable
+# window.
+umask 077
+FREEWRT_RMESH_MOCK="${FREEWRT_RMESH_MOCK:-0}"
+RUN="${FREEWRT_RMESH_RUN:-/var/run/freewrt-rmesh}"
+EFF="$RUN/rmesh-effective.json"
+PROVIDER_BIN="${FREEWRT_PROVIDER_BIN:-/usr/sbin/freewrt-provider}"
+
+note() { logger -t freewrt-rmesh "$*"; }
+
+ensure_run_dir() {  # 0700, also for a directory created before umask took effect in this process
+    mkdir -p "$RUN"
+    chmod 700 "$RUN" 2>/dev/null
+}
+
+# Read a dotted field path (e.g. exit_limits.mbps) from a JSON file. ucode
+# is the only JSON tool in this script (no jsonfilter): one parser only,
+# and field values travel via files, never via any command's argv (secrets
+# must never appear in argv, ps/cmdline included). String fields print
+# verbatim (no quotes, shell-ready); other types serialize with
+# sprintf('%J',...) -- ucode's json() only parses, it does not serialize,
+# so it must not be used for output here.
+json_field() {  # $1=json file path $2=dotted field path
+    [ -s "$1" ] || return 1
+    ucode -e '
+        import { readfile } from "fs";
+        let d = json(readfile(ARGV[0]));
+        let v = d;
+        for (let k in split(ARGV[1], ".")) {
+            if (v == null) break;
+            v = v[k];
+        }
+        if (v == null) exit(0);
+        print((type(v) == "string") ? v : sprintf("%J", v));
+    ' "$1" "$2" 2>/dev/null
+}
+
+# Always use a random high port: each peer on the standard mesh port gets
+# rewritten to a random high port, and the node's hop table translates it
+# back. The standard port is not exposed on nodes.
+rand_high_port() {
+    echo $((65000 + $(tr -dc 0-9 < /dev/urandom 2>/dev/null | head -c 4 | sed 's/^0*//;s/^$/0/') % 500))
+}
+render_peers() {
+    local out p
+    out=""
+    for p in $1; do
+        case "$p" in *:21480) p="${p%:21480}:$(rand_high_port)" ;; esac
+        out="$out $p"
+    done
+    echo "${out# }"
+}
+
+# The peers array from $EFF, space-joined. Shared by the peers subcommand
+# and init.d (which decides whether to declare the easytier instance at
+# all -- empty peers must never become a bare --peers).
+peers_list() {
+    [ -s "$EFF" ] || return 1
+    ucode -e 'import { readfile } from "fs"; print(join(" ", json(readfile(ARGV[0])).peers || []));' "$EFF"
+}
+
+# -- Mesh settings come only from the provider mesh JSON -------------------
+# `freewrt-provider mesh` prints {"network_name","secret","peers":[...],
+# "ipv4","exit"} (optional profile/secure/exit_limits pass through). Three
+# outcomes must stay distinct:
+#   - exit 0, no output: provider says mesh is off -> clear $EFF,
+#     resolve returns 1;
+#   - non-zero exit, invalid JSON, or missing network_name/secret/ipv4:
+#     provider error (e.g. an operator provider temporarily cannot fetch
+#     its config). Not treated as off: keep the last good $EFF if there is
+#     one, else return 1. Tearing the mesh down over a transient failure
+#     costs more than keeping it one more round;
+#   - valid JSON: normalized and stored to $EFF (contains the secret;
+#     umask 077 keeps it 0600).
+# Normalization only picks fields and defaults types, never invents values:
+# peers defaults to [], exit to false.
+provider_mesh_json() {  # prints normalized JSON; rc: 0=config 1=off 2=provider error
+    local out rc
+    out=$("$PROVIDER_BIN" mesh 2>/dev/null); rc=$?
+    if [ $rc -ne 0 ]; then return 2; fi
+    [ -n "$out" ] || return 1
+    printf '%s' "$out" > "$RUN/.provider-mesh.json"
+    ucode -e '
+        import { readfile } from "fs";
+        let d;
+        try { d = json(readfile(ARGV[0])); } catch (e) { exit(2); }
+        if (type(d) != "object" || !d.network_name || !d.secret || !d.ipv4) exit(2);
+        let eff = {
+            network_name: d.network_name,
+            secret: d.secret,
+            peers: (type(d.peers) == "array") ? d.peers : [],
+            ipv4: d.ipv4,
+            exit: (d.exit == true),
+        };
+        if (d.profile) eff.profile = d.profile;
+        if (d.secure != null) eff.secure = (d.secure == true);
+        if (type(d.exit_limits) == "object") eff.exit_limits = d.exit_limits;
+        print(sprintf("%J", eff));
+    ' "$RUN/.provider-mesh.json" 2>/dev/null
+    rc=$?
+    rm -f "$RUN/.provider-mesh.json"
+    [ $rc -eq 0 ] || return 2
+    return 0
+}
+
+# Resolve the effective mesh config into $EFF. Exit code: 0 = enabled
+# ($EFF ready, including a kept last-good copy); 1 = off / never worked
+# ($EFF cleared or absent; caller should stop).
+resolve_rmesh() {
+    ensure_run_dir
+    local eff rc
+    eff=$(provider_mesh_json); rc=$?
+    case $rc in
+        0)
+            printf '%s\n' "$eff" > "$EFF.tmp" && mv -f "$EFF.tmp" "$EFF"
+            return 0 ;;
+        1)
+            rm -f "$EFF"
+            return 1 ;;
+        *)
+            [ -s "$EFF" ] && return 0
+            return 1 ;;
+    esac
+}
+
+# -- Restart EasyTier only when the secret changes --------------------------
+# The provider may rotate the secret on its own schedule; the router does
+# not guess switch dates (fragile, clock drift). It restarts when the hash
+# of the effective secret changes. Only the hash is stored, never plaintext.
+#
+# Persisting the hash must happen after the restart actually happened: an
+# earlier version wrote the new hash when merely asked, before knowing
+# whether the restart occurred at all. So secret_hash_of is a pure
+# function; the caller (cmd_loop_tick_slow) decides whether to restart and
+# whether it succeeded (reconcile_via_init exit code), and only then writes
+# the new hash to $RUN/secret.sha. On failure the old hash stays and the
+# next tick retries.
+secret_hash_of() {  # $1=current secret; pure function, writes nothing
+    printf '%s' "$1" | sha256sum 2>/dev/null | cut -d' ' -f1
+}
+save_secret_hash() {  # $1=new hash, after a confirmed successful restart
+    ensure_run_dir
+    printf '%s\n' "$1" > "$RUN/secret.sha.tmp" 2>/dev/null && mv -f "$RUN/secret.sha.tmp" "$RUN/secret.sha"
+}
+
+# procd_open_instance only reaches procd when wrapped in
+# procd_open_service/procd_close_service (rc.common's start() does that
+# when USE_PROCD=1). procd diffs per instance: unchanged command/env is
+# untouched; only changed (e.g. ET_NETWORK_SECRET) or new instances start
+# or restart. The same mechanism applies a new secret and restores a
+# missing exit instance -- one correct solution to both.
+# Whether EasyTier secure mode is on. Secure mode is all-or-nothing across
+# a network (mixed peers cannot connect), so switching is per-device. Local
+# uci freewrt.vpn.mesh_secure (1/0, manual per-device switch) wins; else
+# the provider mesh JSON secure extension field; neither means off.
+mesh_secure() {
+    case "$(uci -q get freewrt.vpn.mesh_secure 2>/dev/null)" in
+        1|true) echo true; return 0 ;;
+        0|false) echo false; return 0 ;;
+    esac
+    [ "$(json_field "$EFF" secure 2>/dev/null)" = "true" ] && echo true || echo false
+}
+# Fingerprint input for the restart decision: the secret, plus a marker in
+# secure mode, so toggling secure mode also restarts. With secure mode off
+# it is byte-identical to the plain secret, so upgraded routers do not
+# restart an extra time.
+restart_key_of() {  # $1=secret
+    if [ "$(mesh_secure)" = true ]; then printf '%s secure' "$1"; else printf '%s' "$1"; fi
+}
+
+reconcile_via_init() {
+    /etc/init.d/freewrt-rmesh start
+}
+
+# The fw4 'wan' zone's section name and whether wan6 is already in its
+# network list vary by firmware; walk @zone[] indexes looking for
+# name='wan' instead of assuming a named firewall.wan section.
+add_wan6_to_fw_zone() {
+    local i=0 name nets
+    while name=$(uci -q get firewall.@zone[$i].name 2>/dev/null) && [ -n "$name" ]; do
+        if [ "$name" = "wan" ]; then
+            nets=$(uci -q get firewall.@zone[$i].network 2>/dev/null)
+            case " $nets " in
+                *" wan6 "*) ;;
+                *) uci add_list firewall.@zone[$i].network='wan6'; uci commit firewall ;;
+            esac
+            return 0
+        fi
+        i=$((i + 1))
+    done
+    return 1
+}
+
+# WAN hop ports + standard-port protection (the standard mesh port is not
+# exposed). Inbound high ports on the public interface redirect to the
+# local mesh port (inet: v4+v6); the mesh port itself only accepts
+# hop-redirected traffic (ct status dnat) and replies to outbound
+# connections, everything else is dropped (priority filter-20, drop is
+# final). Redirected v4 packets pass via fw4 input_wan's built-in
+# "ct status dnat accept".
+# Note: nft requires a newline or semicolon before } (a whole table once
+# failed to load over this).
+hop_nft_text() {  # $1 = WAN interface
+    cat <<EOF
+table inet freewrt_rmesh_hop
+delete table inet freewrt_rmesh_hop
+table inet freewrt_rmesh_hop {
+	chain prerouting {
+		type nat hook prerouting priority dstnat; policy accept;
+		iifname "$1" meta l4proto { tcp, udp } th dport 65000-65499 redirect to :21480
+	}
+	chain input {
+		type filter hook input priority filter - 20; policy accept;
+		iif "lo" accept
+		meta l4proto { tcp, udp } th dport 21480 ct status dnat accept
+		meta l4proto { tcp, udp } th dport 21480 ct state established,related accept
+		meta l4proto { tcp, udp } th dport 21480 counter drop
+	}
+}
+EOF
+}
+
+# EasyTier's built-in exit node is a userspace TCP proxy: a member's
+# outbound connection is rewritten to this router's mesh IP plus a random
+# port, accepted by easytier-core itself, which then connects to the
+# target on the member's behalf.
+#   Letting members reach the local easytier socket goes in fw4's own
+#   input_rmesh chain (snippet written by ensure_mesh_fw): an accept in a
+#   separate input chain here does nothing, because fw4's rmesh zone
+#   REJECT still runs afterwards and the client gets RST.
+#   exit_guard (safety): targets easytier connects to for others must not
+#   be this router (LuCI/SSH etc., except 127.0.0.1/::1 port 53, which it
+#   needs for DNS) or private networks (the owner's LAN, upstream LANs);
+#   the mesh prefix via et-mesh is unrestricted. Replies (ct direction
+#   reply) always pass -- without that, easytier's RPC answers to
+#   easytier-cli were rejected and no latency data could be read.
+# Mesh's own traffic (procd puts freewrt-rmesh processes in the
+# services/freewrt-rmesh cgroup) is marked 0x200 and policy-routed via
+# WAN, never into the main tunnel; traffic to the mesh prefix is not
+# marked, or exit-proxy replies to members would be sent to WAN and lost
+# (proxy connected, client timed out). Needs kmod-nft-socket; loaded as a
+# separate nft -f so failure does not affect the main table.
+# Borrow limits per residential exit (default 3 clients, 30 Mbps; provider
+# may override via the exit_limits extension field). Enforced by the exit
+# side itself -- my line, my rules; no reporting or central accounting. A
+# borrower that cannot get in will measure this exit as unusable next
+# round and switch away.
+#
+# Direction matters for both criteria:
+#   Clients: a borrower is its mesh source address. A dynamic set with
+#     size=max_clients fails update when full, so the rule does not match
+#     and the next rule rejects. Judged only on ct state new; established
+#     connections are unaffected.
+#   Bandwidth: borrowing consumes this household's uplink, i.e. the side
+#     sending downloaded content back into the mesh (oifname et-mesh), not
+#     the borrower's upload side. Limiting outbound is the correct side.
+exit_limit_vals() {  # prints "max_clients kbytes_per_second"
+    local mc mbps
+    mc="${FREEWRT_RMESH_MAX_CLIENTS:-$(json_field "$EFF" exit_limits.max_clients 2>/dev/null)}"
+    mbps="${FREEWRT_RMESH_MBPS:-$(json_field "$EFF" exit_limits.mbps 2>/dev/null)}"
+    case "$mc" in ''|null|*[!0-9]*) mc=3 ;; esac
+    case "$mbps" in ''|null|*[!0-9]*) mbps=30 ;; esac
+    printf '%s %s\n' "$mc" "$(( mbps * 1000 / 8 ))"
+}
+
+hop_mark_nft_text() {
+    local mc kbs
+    set -- $(exit_limit_vals); mc=$1; kbs=$2
+    # FREEWRT_RMESH_NO_LIMITS=1: fallback. If the dynamic set or limit rule
+    # cannot load on some kernel, the whole nft -f fails together, taking
+    # mark_out (WAN marking) and exit_guard (private-network block) with
+    # it. Those two are routing correctness and safety; the limit rules
+    # must never drag them down.
+    local limits=""
+    [ "${FREEWRT_RMESH_NO_LIMITS:-0}" = 1 ] || limits=1
+    cat <<EOF
+table inet freewrt_rmesh_hop {
+$([ -n "$limits" ] && cat <<LIM
+	set exit_borrowers {
+		type ipv4_addr
+		size $mc
+		flags dynamic,timeout
+		timeout 10m
+	}
+	chain exit_limit {
+		type filter hook input priority filter - 4; policy accept;
+		iifname "et-mesh" socket cgroupv2 level 3 "services/freewrt-rmesh/easytier" ct state new update @exit_borrowers { ip saddr } counter accept
+		iifname "et-mesh" socket cgroupv2 level 3 "services/freewrt-rmesh/easytier" ct state new counter reject
+	}
+LIM
+)
+	chain mark_out {
+		type route hook output priority mangle - 5; policy accept;
+		ip daddr 10.99.0.0/16 return
+		socket cgroupv2 level 2 "services/freewrt-rmesh" meta mark set 0x00000200
+	}
+	chain exit_guard {
+		type filter hook output priority filter - 5; policy accept;
+		ct direction reply accept
+		socket cgroupv2 level 3 "services/freewrt-rmesh/easytier" ip daddr 127.0.0.1 meta l4proto { tcp, udp } th dport 53 accept
+		socket cgroupv2 level 3 "services/freewrt-rmesh/easytier" ip6 daddr ::1 meta l4proto { tcp, udp } th dport 53 accept
+		socket cgroupv2 level 3 "services/freewrt-rmesh/easytier" fib daddr type local counter reject
+		socket cgroupv2 level 3 "services/freewrt-rmesh/easytier" oifname != "et-mesh" ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16, 127.0.0.0/8, 224.0.0.0/4 } counter reject
+$([ -n "$limits" ] && printf '\t\tsocket cgroupv2 level 3 "services/freewrt-rmesh/easytier" oifname "et-mesh" limit rate over %s kbytes/second counter drop' "$kbs")
+	}
+}
+EOF
+}
+
+cmd_hop() {  # on | off; idempotent (declare-then-delete header, nft -f replaces the table atomically)
+    local wan
+    if [ "$1" = on ]; then
+        wan=$(ip route show default 2>/dev/null | awk '{print $5; exit}')
+        [ -n "$wan" ] || return 0
+        hop_nft_text "$wan" | nft -f -
+        if ! hop_mark_nft_text | nft -f - 2>/dev/null; then
+            # Suspect the limit rules first (dynamic set / limit rate may be
+            # unsupported on old kernels): retry without limits to keep
+            # mark_out and exit_guard alive.
+            if FREEWRT_RMESH_NO_LIMITS=1 hop_mark_nft_text | nft -f - 2>/dev/null; then
+                logger -t freewrt-rmesh "出口限额规则加不上，已退回不带限额的标记/守卫表（借道台数与带宽将不受限）"
+            else
+                logger -t freewrt-rmesh "自身流量标记链加不上（缺 kmod-nft-socket？）——组网流量可能进主隧道"
+            fi
+        fi
+    else
+        nft delete table inet freewrt_rmesh_hop 2>/dev/null
+        return 0
+    fi
+}
+
+# When whole-router WAN IPv6 (freewrt-wan-ipv6) is on, it owns wan6, WAN
+# interface v6 and the v6 outbound allowlist -- its allowlist is a
+# superset of the freewrt_rmesh_v6 table below. Then this function only
+# removes its own table: with both present, this table's "reject the rest"
+# would also block OpenVPN's v6; and off must not delete wan6 or disable
+# WAN v6 (that belongs to the whole router, not the mesh). Only when that
+# feature is off does the original logic below apply.
+wan_ipv6_owned() {
+    local b="${FREEWRT_WAN_V6_BIN:-/usr/sbin/freewrt-wan-ipv6}"
+    [ -f "$b" ] && /bin/sh "$b" enabled
+}
+
+cmd_v6() {  # enable IPv6 on WAN, allow only EasyTier outbound (high ports) + hop-redirected mesh port; LAN stays off
+    if wan_ipv6_owned; then
+        nft delete table inet freewrt_rmesh_v6 2>/dev/null
+        return 0
+    fi
+    local wan; wan=$(ip route show default 2>/dev/null | awk '{print $5; exit}')
+    [ -n "$wan" ] || return 0
+    if [ "$1" = on ]; then
+        sysctl -qw "net.ipv6.conf.$wan.disable_ipv6=0" 2>/dev/null
+        uci -q get network.wan6 >/dev/null || { uci set network.wan6=interface; uci set network.wan6.proto=dhcpv6; uci set network.wan6.device="@wan"; uci set network.wan6.reqprefix=no; uci commit network; ifup wan6; }
+        # wan6 must be in fw4's wan zone for the mesh port's v6 inbound rule
+        # to mean anything (the rule itself lives in our raw nft table below,
+        # bypassing fw4's zone abstraction, but zone membership still
+        # affects fw4's own handling of wan6 traffic). Checked idempotently
+        # on every v6 on, not only when wan6 is first created.
+        add_wan6_to_fw_zone
+        nft -f - <<EOF
+table inet freewrt_rmesh_v6
+delete table inet freewrt_rmesh_v6
+table inet freewrt_rmesh_v6 {
+	chain input { type filter hook input priority -10; policy accept;
+		meta nfproto ipv4 accept
+		iifname != "$wan" accept
+		ct state established,related accept
+		meta l4proto ipv6-icmp accept
+		meta l4proto { tcp, udp } th dport 21480 ct status dnat accept
+	}
+	chain output { type filter hook output priority 0; policy accept;
+		meta nfproto ipv4 accept
+		oifname != "$wan" accept
+		ct state established,related accept
+		meta l4proto ipv6-icmp accept
+		meta l4proto { tcp, udp } th dport 65000-65499 accept
+		meta l4proto { tcp, udp } th sport 21480 accept
+		udp dport 3478 accept
+		udp sport 546 udp dport 547 accept
+		counter reject
+	}
+	chain forward { type filter hook forward priority 0; policy accept;
+		meta nfproto ipv6 counter reject
+	}
+}
+EOF
+    else
+        nft delete table inet freewrt_rmesh_v6 2>/dev/null
+        ifdown wan6 2>/dev/null
+        uci -q delete network.wan6 && uci commit network
+        sysctl -qw "net.ipv6.conf.$wan.disable_ipv6=1" 2>/dev/null
+    fi
+}
+
+# Meter table rule text (separate function: ensure_mesh_fw hashes it for a signature, tests read it without hardware).
+meter_nft_text() {
+    cat <<'EOF'
+table inet freewrt_rmesh_meter {
+    chain in {
+        type filter hook input priority filter - 10; policy accept;
+        iifname "et-mesh" ip saddr 10.99.0.0/16 meta l4proto { tcp, udp } th dport >= 1024 ct direction original counter comment "freewrt-rmesh-exit-in"
+    }
+    chain out {
+        type filter hook output priority filter - 10; policy accept;
+        oifname "et-mesh" ip daddr 10.99.0.0/16 meta l4proto { tcp, udp } th sport >= 1024 ct direction reply counter comment "freewrt-rmesh-exit-out"
+    }
+}
+EOF
+}
+
+# Whether a single rule loads in nft (trial-compile in a probe table, not
+# installed). Multi-line form is required: comment "..." directly followed
+# by ; } on one line is an nft syntax error (hit on hardware).
+nft_rule_loadable() {
+    printf 'table inet freewrt_probe {\n\tchain c {\n\t\t%s\n\t}\n}\n' "$1" | nft -c -f - >/dev/null 2>&1
+}
+
+# et-mesh is in no fw4 zone by default and fw4 input drops by default, so
+# other members cannot reach this router at all (not even ping). Create an
+# rmesh zone: inbound reject by default, only ping and the local easytier
+# socket (exit proxy) allowed; no forwarding (members must not reach the
+# LAN through this router). Write uci and reload fw4 once only when
+# something is missing (reload rebuilds the whole fw4 table); do not
+# delete on mesh stop -- with et-mesh absent these rules match nothing,
+# avoiding a reload on every start/stop.
+# Prints changed / unchanged, for tests and logs.
+ensure_mesh_fw() {
+    local changed=0
+    if [ "$(uci -q get firewall.rmesh)" != "zone" ]; then
+        uci set firewall.rmesh=zone
+        uci set firewall.rmesh.name=rmesh
+        uci add_list firewall.rmesh.device=et-mesh
+        uci set firewall.rmesh.input=REJECT
+        uci set firewall.rmesh.output=ACCEPT
+        uci set firewall.rmesh.forward=REJECT
+        changed=1
+    fi
+    # Exits use EasyTier's built-in exit node (allow rule in the
+    # input_rmesh snippet below); delete the old sing-box exit allow rule
+    # left by older firmware.
+    if uci -q get firewall.rmesh_exit >/dev/null; then
+        uci delete firewall.rmesh_exit
+        changed=1
+    fi
+    # SSH into the router over the mesh, from nodes only. Only the node
+    # subnet is allowed, not other routers: every router owner has root on
+    # their own box, and opening the whole mesh would let them brute-force
+    # other households' root passwords.
+    if [ "$(uci -q get firewall.rmesh_ssh.src_ip)" != "10.99.0.0/24" ]; then
+        uci set firewall.rmesh_ssh=rule
+        uci set firewall.rmesh_ssh.name=Allow-rmesh-ssh-from-nodes
+        uci set firewall.rmesh_ssh.src=rmesh
+        uci set firewall.rmesh_ssh.src_ip=10.99.0.0/24
+        uci set firewall.rmesh_ssh.proto=tcp
+        uci set firewall.rmesh_ssh.dest_port=22
+        uci set firewall.rmesh_ssh.target=ACCEPT
+        changed=1
+    fi
+    if [ "$(uci -q get firewall.rmesh_ping)" != "rule" ]; then
+        uci set firewall.rmesh_ping=rule
+        uci set firewall.rmesh_ping.name=Allow-rmesh-ping
+        uci set firewall.rmesh_ping.src=rmesh
+        uci set firewall.rmesh_ping.proto=icmp
+        uci set firewall.rmesh_ping.icmp_type=echo-request
+        uci set firewall.rmesh_ping.target=ACCEPT
+        changed=1
+    fi
+    # Allow "others borrowing this router as exit over the mesh" at the
+    # head of fw4's input_rmesh chain (the exit proxy listen port is
+    # random). fw4 inserts chain-pre/<chain>/ snippets at the head of that
+    # chain on every reload; the chain is only jumped to on
+    # `iifname et-mesh`, so rules need no iifname of their own.
+    #
+    # **Two rules, both required** (measured):
+    #   1) cgroup match: most precise, only easytier's own sockets. But on
+    #      some routers it never matches -- `socket cgroupv2` levels 1/2/3
+    #      all matched 0 packets on one device class while the same rule
+    #      matched on a test router. Ruled out: rejected-packet logs showed
+    #      the destination was its current proxy port; direct connection
+    #      also matched 0 (not p2p/relay related); /proc/<pid>/cgroup
+    #      identical; both cgroup2-only with same net_cls; module present;
+    #      rule before reject; easytier restart and fw4 reload tried. Cause
+    #      unknown, consequence clear: that router still gets listed as an
+    #      available exit and whoever picks it silently gets nothing
+    #      (0 bytes, no warning).
+    #   2) Port fallback: new connections from inside the mesh to local
+    #      ports >=1024 are allowed, independent of socket/cgroup. Low
+    #      ports (SSH 22, LuCI 80/443, DNS 53) stay blocked by zone policy,
+    #      and proxied connections to local/private addresses are still
+    #      stopped by exit_guard. Residential exits must work direct and
+    #      relayed; widening this beats silent packet loss.
+    #
+    # Validate each rule before writing: without kmod-nft-socket rule 1
+    # would fail the whole fw4 load; then write only rule 2 (older code
+    # deleted the whole snippet and the exit was unusable).
+    # Exit traffic metering: **policy and metering are separate**; the two
+    # fw4 allow rules above only allow, byte counts are read from our own
+    # table below. Borrowed connections are initiated by the peer with us
+    # as server: their packets are conntrack original direction, ours back
+    # are reply; connections we initiate into the mesh are the opposite.
+    # `ct direction` separates the two without knowing easytier's random
+    # per-restart proxy port. Same port scope as the allow rules (>=1024):
+    # low ports SSH 22 / LuCI 80,443 / DNS 53 are not borrowing.
+    #
+    # Neither meter rule can live in fw4's chains: fw4 base input/output
+    # starts with `ct state vmap { established : accept, related :
+    # accept }`, so established packets are accepted there and never reach
+    # input_rmesh/output_rmesh. A first version put outbound under
+    # chain-pre/output_rmesh/ and measured a constant 0; reusing the allow
+    # rules' counters inbound is also wrong -- they carry `ct state new`
+    # and only count handshake packets (3 connections, 412 bytes, all
+    # SYN). So: own table, own hooks (same pattern as freewrt_rmesh_hop),
+    # priority slightly before filter, pure counter, policy accept, no
+    # verdict changes.
+    #
+    # Reinstalling the table must delete then recreate (`nft -f` appends to
+    # an existing table; reruns would stack rules), but deletion zeroes the
+    # counters, so reinstall only when the table is absent or the rule text
+    # changed (upgrade). Signature in $RUN (tmpfs); after reboot it is gone
+    # and reinstall happens anyway -- nft counters do not survive reboot.
+    if [ "$FREEWRT_RMESH_MOCK" != "1" ]; then
+        local meter sig
+        meter=$(meter_nft_text)
+        # md5sum, not cksum: this firmware's busybox has no cksum (measured).
+        sig=$(printf '%s' "$meter" | md5sum 2>/dev/null | awk '{print $1}')
+        if ! nft list chain inet freewrt_rmesh_meter in >/dev/null 2>&1 \
+           || [ "$(cat "$RUN/meter.sig" 2>/dev/null)" != "$sig" ]; then
+            if printf 'table inet freewrt_rmesh_meter\ndelete table inet freewrt_rmesh_meter\n%s\n' "$meter" \
+               | nft -f - 2>/dev/null; then
+                printf '%s\n' "$sig" > "$RUN/meter.sig"
+            else
+                note "⚠️ 出口计量表装不上（不影响数据面）"
+            fi
+        fi
+    fi
+    local snip="${FREEWRT_RMESH_NFTD:-/usr/share/nftables.d}/chain-pre/input_rmesh/20-freewrt-rmesh-exit.nft"
+    local rule_cg='socket cgroupv2 level 3 "services/freewrt-rmesh/easytier" counter accept comment "freewrt-rmesh-exit-in"'
+    local rule_port='ip saddr 10.99.0.0/16 meta l4proto { tcp, udp } th dport >= 1024 ct state new counter accept comment "freewrt-rmesh-exit-in-port"'
+    local want=""
+    nft_rule_loadable "$rule_cg" && want="$rule_cg"
+    nft_rule_loadable "$rule_port" && want="${want:+$want
+}$rule_port"
+    if [ -n "$want" ]; then
+        if [ "$(cat "$snip" 2>/dev/null)" != "$want" ]; then
+            mkdir -p "${snip%/*}" && printf '%s\n' "$want" > "$snip"
+            changed=1
+        fi
+    elif [ -e "$snip" ]; then
+        rm -f "$snip"; changed=1
+    fi
+    if [ "$changed" = 1 ]; then
+        uci commit firewall
+        [ "$FREEWRT_RMESH_MOCK" = "1" ] || /etc/init.d/firewall reload >/dev/null 2>&1
+        echo changed
+    else
+        echo unchanged
+    fi
+}
+
+cmd_loop_tick_slow() {
+    resolve_rmesh || return 0
+
+    local sec newh oldh
+    sec=$(json_field "$EFF" secret)
+    newh=$(secret_hash_of "$(restart_key_of "$sec")")
+    oldh=$(cat "$RUN/secret.sha" 2>/dev/null || echo "")
+    if [ -n "$newh" ] && [ "$newh" != "$oldh" ]; then
+        # Restart first; only persist the new hash after it succeeds
+        # ("succeeds" = procd re-declared the instance without error; procd
+        # is async, so this cannot confirm EasyTier actually reconnected).
+        # On failure keep the old hash; the next tick recomputes and retries
+        # until it really succeeds.
+        reconcile_via_init && save_secret_hash "$newh"
+    fi
+
+}
+
+# One round per call, invoked by freewrt-daemon every 30 s. Periods are
+# judged by timestamp files, not in-process counters, so a fresh process
+# each time neither over-runs nor skips.
+_due() {  # $1=name $2=period seconds; when due, record now and return 0
+    local f="$RUN/tick.$1" now
+    now=$(date +%s)
+    [ $((now - $(cat "$f" 2>/dev/null || echo 0))) -ge "$2" ] || return 1
+    echo "$now" > "$f"
+}
+cmd_tick() {
+    mkdir -p "$RUN"
+    _due slow 300 && cmd_loop_tick_slow
+    # Pick an exit every 60 s (by region, fastest, OpenVPN included); see
+    # /usr/sbin/freewrt-exitsel
+    local es="${FREEWRT_EXITSEL_BIN:-/usr/sbin/freewrt-exitsel}"
+    # --if-idle: if a round is already running (e.g. LuCI toggle), skip
+    # instead of running concurrently
+    _due exitsel 60 && [ -x "$es" ] && "$es" tick --if-idle
+    return 0
+}
+
+# Compatibility with the old init (loop instance); unused since freewrt-daemon
+cmd_loop() {
+    while true; do cmd_tick; sleep 30; done
+}
+
+[ "$FREEWRT_RMESH_MOCK" = "1" ] && return 0 2>/dev/null
+
+case "$1" in
+    peers)
+        [ -s "$EFF" ] || exit 1
+        render_peers "$(peers_list)"
+        ;;
+    v6) cmd_v6 "$2" ;;
+    hop) cmd_hop "$2" ;;
+    fw) ensure_mesh_fw ;;
+    resolve) resolve_rmesh ;;
+    field) json_field "$EFF" "$2" ;;
+    secure) mesh_secure ;;
+    tick) cmd_tick ;;
+    loop) cmd_loop ;;
+    *) echo "usage: $0 peers|v6 on|off|hop on|off|fw|resolve|field <path>|secure|tick|loop" >&2; exit 2 ;;
+esac

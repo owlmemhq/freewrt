@@ -1,0 +1,28 @@
+config main 'main'
+	option provider 'manual'
+	option watchdog '1'
+
+config vpn 'vpn'
+	option split_tunnel '1'
+	option split_mode ''
+	option country 'cn'
+	option video_direct '1'
+	option gfw_only '1'
+	option video_last_refresh ''
+	# IPv6 on the WAN port (the router itself uses it to reach servers; the LAN stays IPv4-only). 0 = disable IPv6 machine-wide (old behaviour); see /usr/sbin/freewrt-wan-ipv6
+	option wan_ipv6 '1'
+	option region ''
+
+config mesh 'mesh'
+	option enabled '0'
+	option network_name ''
+	option secret ''
+	option peers ''
+	option ipv4 ''
+	option exit '0'
+
+config update 'update'
+	option url ''
+
+# List sources live in freewrt.lists.* (public defaults); the core only reserves the section name.
+config lists 'lists'

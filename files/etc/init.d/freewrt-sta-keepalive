@@ -1,0 +1,27 @@
+#!/bin/sh /etc/rc.common
+# Wakes stuck WiFi STAs by deauth — see /usr/sbin/freewrt-sta-keepalive header.
+START=99
+USE_PROCD=1
+
+# The resident daemon has moved into freewrt-daemon, but start here is still
+# called (LuCI, freewrt-vpn boot(), manual debugging) and procd starts
+# disabled services too, which would bring the old daemon back. So start
+# only makes sure freewrt-daemon is running and declares no instance of its
+# own (procd drops any leftover old instance).
+ensure_freewrt_daemon() {
+    local d="${FREEWRT_DAEMON_INIT:-/etc/init.d/freewrt-daemon}"
+    [ -x "$d" ] || return 1
+    "$d" enabled >/dev/null 2>&1 || "$d" enable >/dev/null 2>&1
+    "$d" running >/dev/null 2>&1 || "$d" start >/dev/null 2>&1
+    return 0
+}
+
+start_service() {
+    ensure_freewrt_daemon && return 0   # only if freewrt-daemon is absent (should not happen; same package)
+    procd_open_instance freewrt-sta-keepalive
+    procd_set_param command /usr/sbin/freewrt-sta-keepalive
+    procd_set_param respawn 5 5 0
+    procd_set_param stdout 0
+    procd_set_param stderr 0
+    procd_close_instance
+}

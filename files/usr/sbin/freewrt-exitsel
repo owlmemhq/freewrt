@@ -1,0 +1,620 @@
+#!/bin/sh
+# Exit selection: exit via the chosen region, through the fastest exit
+# (OpenVPN included). Regions and server lists come only from
+# `freewrt-provider regions` (see docs/provider.md): if the provider has no
+# regions function or returns empty, tick does nothing and exits normally
+# (that is the manual provider -- no region list, no automatic exit
+# selection, the user's chosen server connects as usual).
+#   - Latency/loss: each round pings every exit 3 packets over the mesh
+#     (not via OpenVPN, no download speed test); EasyTier route table
+#     path_latency is not real latency, measured and discarded;
+#   - Candidates = mesh exit directory ($RUN/exits.json, maintained by the
+#     provider's own tick.d hooks; the core does not fetch it), filtered by
+#     region: auto-region off (OpenVPN mode) -> only **nodes** in the
+#     selected region (OpenVPN only by default, no residential exits, no
+#     latency-based mesh switching); on -> nodes and residential exits in
+#     all provider regions (CN excluded for outbound); return-home
+#     (selected CN) -> CN only. Loss >10%, unmeasurable or zero latency
+#     never qualifies;
+#   - OpenVPN mode: chosen node -> OpenVPN connects directly to that node's
+#     server name (directory hostname; short names completed with the
+#     domain suffix from same-region remotes), mode ovpn;
+#   - Auto-region mode: no OpenVPN; LAN traffic goes via et-mesh to the
+#     chosen exit (freewrt-egress mesh);
+#   - Balancing + damping: within fastest +50 ms counts as equally good;
+#     stay while the current exit is in that band; switch only after 3
+#     consecutive rounds out of band and >=1800 s since the last switch;
+#     which band member to pick is seeded per device (br-lan MAC);
+#   - OpenVPN down (tun0 without address over 60 s) -> no damping, switch
+#     to mesh immediately (fastest reachable candidate first); back to
+#     ovpn when it recovers.
+# Runtime files all live in $RUN (tmpfs, cleared on reboot):
+#   regions.json   this round's provider regions snapshot (tick writes, backups reads)
+#   ovpn-server    host OpenVPN actually connects to (freewrt-vpn resolve_connect_server reads it first)
+#   region         effective region code (e.g. jp; freewrt-vpn / freewrt-vpn-routing prefer it)
+#   exit-nodes     EasyTier --exit-nodes order (read by init.d/freewrt-rmesh)
+#   exitsel.state  <current mesh_ip> <candidate mesh_ip> <streak> <last switch epoch> <tun0 down-since epoch> <transport candidate|-> <transport streak>
+#   Usage: freewrt-exitsel tick|status|reset|backups <primary>
+RUN="${FREEWRT_EXITSEL_RUN:-/var/run/freewrt-rmesh}"
+STATE="$RUN/exitsel.state"
+PROVIDER_BIN="${FREEWRT_PROVIDER_BIN:-/usr/sbin/freewrt-provider}"
+
+code2iso() { local c; c=$(echo "$1" | tr 'a-z' 'A-Z'); [ "$c" = UK ] && c=GB; echo "$c"; }
+iso2code() { local c; c=$(echo "$1" | tr 'A-Z' 'a-z'); [ "$c" = gb ] && c=uk; echo "$c"; }
+
+# stdin: <kind> <ISO> <mesh_ip> <hostname|-> <lat|-> <loss>; $1=auto(0|1) $2=selected region ISO $3=offered (comma-separated ISO)
+# OpenVPN mode (auto off) uses OpenVPN only by default: candidates are
+# nodes only; residential exits qualify only under auto-region.
+exitsel_filter() {
+    awk -v auto="$1" -v sel="$2" -v off=",$3," '
+        { iso = $2 }
+        auto != "1" && $1 != "node" { next }
+        sel == "CN" { if (iso == "CN") print; next }
+        auto != "1" { if (iso == sel) print; next }
+        iso != "CN" && index(off, "," iso ",") > 0 { print }'
+}
+
+# Valid candidates (unmeasurable or 0 ms latency never qualifies): latency
+# is a number >0; loss >10% is out; residential with unknown loss (not in
+# the peer table = not direct) is out, nodes with unknown loss still count
+# (nodes connect via OpenVPN directly).
+exitsel_valid() {
+    awk '$5 ~ /^[0-9]+(\.[0-9]+)?$/ && ($5 + 0) > 0 && !($1 == "residential" && ($6 == "-" || $6 == "")) && ($6 == "-" || ($6 + 0) <= 10)'
+}
+
+# stdin as above (already filtered); $1=current mesh_ip|- $2=last candidate|- $3=streak $4=last switch epoch $5=now $6=device seed
+# Output: <stay|count|switch|none> <mesh_ip|-> <streak>
+# Balancing: within fastest +50 ms is equally good -- stay while the
+# current exit is in band; when switching, pick within the band by device
+# seed (band sorted by mesh_ip, seed mod count), so routers spread across
+# exits while one router does not flap.
+# Damping: out of band for 3 consecutive rounds (60 s each) and >=1800 s
+# since the last switch before switching; first pick (current -) is direct.
+# If the current exit is **no longer a valid candidate** (dropped from the
+# exit directory -- including a residential exit temporarily removed while
+# its uplink is busy -- loss over limit, or unmeasurable), 3 consecutive
+# rounds switch without waiting out 1800 s. That 30 minutes guards against
+# flapping to a merely slightly faster exit; it must not pin anyone to an
+# exit that no longer works. Still a candidate but slower: full 1800 s.
+# $7=1: OpenVPN mode with the tunnel up; proactive server switching stays
+# conservative. Traffic goes via OpenVPN directly, and mesh ping (3
+# packets, often relayed) says nothing about tunnel health -- a tunnel
+# with 0% loss was judged invalid because mesh ping lost 1 of 3 packets
+# (33%), switched after 3 minutes, 6 times in one night, each reconnect
+# dropping seconds. So with $7=1:
+#   - only dropping out of the exit directory counts as unusable (loss or
+#     unmeasurable latency do not); tunnel down 60 s is handled immediately
+#     by cmd_tick, not here;
+#   - the equally-good band widens to fastest +100 ms, and switching needs
+#     10 consecutive rounds (10 minutes) plus >=14400 s (4 hours) since
+#     the last switch.
+exitsel_pick() {
+    local v bl near pick c band=50 need=3 gap=1800 all
+    all=$(cat)
+    v=$(echo "$all" | exitsel_valid)
+    [ "${7:-0}" = 1 ] && { band=100; need=10; gap=14400; }
+    [ -n "$v" ] || { echo "none - 0"; return 0; }
+    bl=$(echo "$v" | awk 'NR == 1 || $5 + 0 < m { m = $5 + 0 } END { print m }')
+    near=$(echo "$v" | awk -v m="$bl" -v b="$band" '$5 + 0 <= m + b { print $3 }' | sort -t. -k1,1n -k2,2n -k3,3n -k4,4n)
+    pick=$(echo "$near" | awk -v s="${6:-0}" -v n="$(echo "$near" | wc -l)" 'NR == (s % n) + 1')
+    if [ "$1" = "-" ]; then echo "switch $pick 0"; return 0; fi
+    if echo "$near" | grep -qxF "$1"; then echo "stay $1 0"; return 0; fi
+    c=$(($3 + 1))
+    local gone=1 pool="$v"
+    [ "${7:-0}" = 1 ] && pool="$all"
+    echo "$pool" | awk -v ip="$1" '$3 == ip { f = 1 } END { exit !f }' && gone=0
+    if [ "$c" -ge "$need" ] && { [ "$gone" = 1 ] || [ $(($5 - $4)) -ge "$gap" ]; }; then echo "switch $pick 0"; else echo "count $pick $c"; fi
+}
+
+# stdin: busybox ping -q summary; output <rounded avg latency|-> <loss %|-> (latency - when all lost or no output)
+ping_parse() {
+    awk '/packet loss/ { for (i = 1; i <= NF; i++) if ($i ~ /%$/) { loss = $i; sub(/%/, "", loss) } }
+         /min\/avg\/max/ { split($4, t, "/"); avg = int(t[2] + 0.5) }
+         END { print (avg == "" ? "-" : avg), (loss == "" ? "-" : loss) }'
+}
+# Transport mode in OpenVPN mode (auto off): OpenVPN only by default. The
+# only mesh-mode case is the OpenVPN-down-60 s fallback (cmd_tick); switch
+# back as soon as the tunnel recovers. $1=current mode $2=tunnel up 1/0
+ovpn_mode_transport() {
+    [ "$1" = mesh ] && [ "$2" = 1 ] && { echo to-ovpn; return 0; }
+    echo stay
+}
+
+# Per-device seed for balancing (exitsel_pick chooses seed mod count inside
+# the fastest +50 ms band, spreading routers out). Measured: some
+# firmware's busybox has no cksum, so `MAC | cksum` yielded empty and
+# awk's `s % n` computed 0 -- always the first band member, spreading never
+# worked on those devices, silently. Use cksum when present (do not
+# reshuffle existing devices); otherwise fall back to the MAC's last 4 hex
+# digits as decimal -- MACs are unique per device, as good as a checksum,
+# and need no external tool.
+mac_seed() {
+    local a s
+    a=$(cat /sys/class/net/br-lan/address 2>/dev/null)
+    [ -n "$a" ] || { echo 0; return 0; }
+    s=$(printf '%s' "$a" | cksum 2>/dev/null | cut -d" " -f1)
+    case "$s" in ''|*[!0-9]*) : ;; *) echo "$s"; return 0 ;; esac
+    printf '%s' "$a" | tr -dc '0-9a-fA-F' | tail -c 4 | awk '{
+        n = 0
+        for (i = 1; i <= length($0); i++) {
+            v = index("0123456789abcdef", tolower(substr($0, i, 1))) - 1
+            if (v < 0) v = 0
+            n = n * 16 + v
+        }
+        print n
+    }'
+}
+
+# Server name assembly: directory hostname may be a full hostname or a
+# short name (same-region servers share a domain suffix, derived from the
+# current server name or same-region remotes; the core hardcodes no
+# domain).
+host_suffix() {  # $1=full hostname -> ".example.com"; no dot -> empty
+    case "$1" in *.*) echo ".${1#*.}" ;; *) echo "" ;; esac
+}
+server_name() {  # $1=hostname (short or full) $2=suffix (may be empty)
+    case "$1" in *.*) echo "$1" ;; *) echo "$1$2" ;; esac
+}
+# $1=comma-separated remotes host list $2=hostname; 0=in list
+in_remotes() {
+    case ",$1," in *",$2,"*) return 0 ;; *) return 1 ;; esac
+}
+
+# OpenVPN server re-check. Pure function; stdin=candidate rows (unfiltered,
+# exitsel_valid applied inside).
+# $1=current OpenVPN server (full hostname, may be empty) $2=seconds tunnel
+# down (0=up) $3=current region code (cn/jp...) $4=consecutive rounds not
+# in candidates so far (cmd_tick stores it in $RUN/ovpn-miss) $5=same-region
+# remotes host list (comma-separated, from provider regions, may be empty)
+# Output: ok | none | miss <N> | replace <server>
+# Current server still in the exit directory or remotes list and tunnel
+# down under 60 s -> ok; otherwise switch to the lowest-latency same-region
+# node that is not itself; failing that first remotes entry, failing that
+# the region cluster name (<region code>+suffix).
+# "Not in candidates" needs 2 consecutive rounds before switching: a node
+# that just restarted briefly fails mesh ping and drops out; switching at
+# once would restart twice for nothing. Tunnel down 60 s still switches
+# immediately.
+ovpn_server_check() {
+    local srv="$1" bad="${2:-0}" code="$3" miss="${4:-0}" remotes="${5:-}" suffix iso all rows best
+    [ -n "$srv" ] || { echo none; return 0; }
+    suffix=$(host_suffix "$srv")
+    # Presence is judged from the exit directory (raw rows), not mesh ping
+    # validity: OpenVPN is direct, mesh ping loss says nothing about it.
+    # Only replacement targets must be valid.
+    all=$(cat)
+    rows=$(echo "$all" | exitsel_valid)
+    iso=$(code2iso "$code")
+    if [ "$bad" -lt 60 ]; then
+        # Cluster name is never in candidates: tunnel up means do not restart for it
+        [ "$srv" = "$code$suffix" ] && { echo ok; return 0; }
+        if echo "$all" | awk -v s="$srv" -v suf="$suffix" \
+            '$1 == "node" && ($4 == s || $4 suf == s) { f = 1 } END { exit !f }'; then
+            echo ok; return 0
+        fi
+        in_remotes "$remotes" "$srv" && { echo ok; return 0; }
+        [ $((miss + 1)) -lt 2 ] && { echo "miss $((miss + 1))"; return 0; }
+    fi
+    best=$(echo "$rows" | awk -v iso="$iso" -v s="$srv" -v suf="$suffix" \
+        '$1 == "node" && $2 == iso && $4 != "-" && $4 != s && $4 suf != s { print $5, $4 }' \
+        | sort -n | awk 'NR == 1 { print $2 }')
+    if [ -n "$best" ]; then
+        best=$(server_name "$best" "$suffix")
+    else
+        best=$(echo "$remotes" | tr ',' '\n' | awk -v s="$srv" '$0 != "" && $0 != s { print; exit }')
+        [ -n "$best" ] || best="$code$suffix"
+    fi
+    [ "$best" = "$srv" ] && { echo ok; return 0; }
+    echo "replace $best"
+}
+
+# Same-region backup OpenVPN servers, appended after primary when
+# freewrt-vpn generates its config. stdin as exitsel_valid input (candidate
+# snapshot saved by tick); $1 = primary (full hostname); $2 = same-region
+# remotes host list (comma-separated, may be empty). Output, one per line:
+# top 2 same-region nodes by latency (excluding primary) + remotes +
+# region cluster name fallback; anything equal to primary is omitted.
+ovpn_backups() {
+    local p="$1" remotes="${2:-}" suffix code
+    suffix=$(host_suffix "$p")
+    code=$(echo "${p%%.*}" | sed 's/[0-9]*$//')
+    { exitsel_valid | awk -v iso="$(code2iso "$code")" -v p="$p" -v suf="$suffix" \
+        '$1 == "node" && $2 == iso && $4 != "-" && $4 != p && $4 suf != p { print $5, $4 }' \
+        | sort -n | awk -v suf="$suffix" 'NR <= 2 { h = $2; if (h !~ /\./) h = h suf; print h }'
+      echo "$remotes" | tr ',' '\n'
+      echo "$code$suffix"; } | awk -v p="$p" '$0 != "" && $0 != p && !s[$0]++'
+}
+
+# Whether a provider regions snapshot is usable: valid non-empty JSON array. $1=file
+regions_valid() {
+    [ -s "$1" ] || return 1
+    ucode -e '
+        import { readfile } from "fs";
+        let d;
+        try { d = json(readfile(ARGV[0])); } catch (e) { exit(1); }
+        exit((type(d) == "array" && length(d) > 0) ? 0 : 1);
+    ' "$1" 2>/dev/null
+}
+
+offered() {  # $1=regions.json -> provider regions, comma-separated ISO
+    ucode -e '
+        import { readfile } from "fs";
+        let d = json(readfile(ARGV[0]));
+        let out = [];
+        for (let s in (type(d) == "array" ? d : [])) { let c = uc(s.id || ""); if (c == "UK") c = "GB"; if (c) push(out, c); }
+        print(join(",", out));
+    ' "$1" 2>/dev/null
+}
+
+region_remotes() {  # $1=regions.json $2=region code (cn/jp/uk...) -> that region's remotes hosts, comma-separated (ports stripped)
+    ucode -e '
+        import { readfile } from "fs";
+        let d = json(readfile(ARGV[0]));
+        let want = uc(ARGV[1]); if (want == "UK") want = "GB";
+        for (let s in (type(d) == "array" ? d : [])) {
+            let c = uc(s.id || ""); if (c == "UK") c = "GB";
+            if (c != want) continue;
+            let out = [];
+            for (let r in (type(s.remotes) == "array" ? s.remotes : []))
+                push(out, split(r, ":")[0]);
+            print(join(",", out));
+            exit(0);
+        }
+    ' "$1" "$2" 2>/dev/null
+}
+
+[ "$FREEWRT_EXITSEL_MOCK" = "1" ] && return 0 2>/dev/null
+
+# -- Real-hardware logic below ----------------------------------------------
+log() { logger -t freewrt-exitsel "$*"; }
+
+# Candidate rows (unfiltered): exit directory x mesh-ping latency/loss.
+# EasyTier route table path_latency is not real latency (relay rows smaller
+# than the first hop, direct rows nearly double ping), so each round pings
+# every directory member 3 packets in parallel. The router's own packets to
+# the mesh prefix go via et-mesh (EasyTier over WAN), not OpenVPN -- this
+# measures the mesh path itself. All lost = unmeasurable (latency -), never
+# qualifies.
+candidates() {
+    local self dir rows
+    # Every router is an exit, so the directory contains this router too -- never a candidate for itself
+    self=$(ip -4 addr show et-mesh 2>/dev/null | awk '/inet / { split($2, a, "/"); print a[1]; exit }')
+    rows=$(ucode -e '
+        import { readfile } from "fs";
+        let d = json(readfile(ARGV[0]));
+        for (let e in (d && d.exits) || [])
+            print(join(" ", [ e.kind, uc(e.country || "-"), e.mesh_ip, e.hostname || "-" ]), "\n");
+    ' "$RUN/exits.json" 2>/dev/null)
+    dir="$RUN/ping"; rm -rf "$dir"; mkdir -p "$dir"
+    # wait must be in the same (pipeline-right) subshell as the background pings; outside, it waits for nothing (measured: all -)
+    echo "$rows" | { while read -r kind iso ip host; do
+        case "$ip" in 10.99.*) ;; *) continue ;; esac
+        [ "$ip" = "$self" ] && continue
+        # -w: overall ping deadline. A ping that never exits would hang the wait below forever (seen in the field)
+        ping -c 3 -W 2 -w 8 -q "$ip" 2>/dev/null | ping_parse > "$dir/$ip" &
+    done; wait; }
+    echo "$rows" | while read -r kind iso ip host; do
+        [ -n "$ip" ] && [ "$ip" != "$self" ] || continue
+        set -- $(cat "$dir/$ip" 2>/dev/null)
+        echo "$kind $iso $ip $host ${1:--} ${2:--}"
+    done
+}
+
+# RTT via tun0 to the tunnel gateway (ms, average); - when unmeasurable
+tun_rtt() {
+    local gw out
+    gw=$(ip -4 addr show tun0 2>/dev/null | awk '/inet / { split($2, a, "/"); split(a[1], o, "."); print o[1] "." o[2] "." o[3] ".1"; exit }')
+    [ -n "$gw" ] || { echo -; return 0; }
+    out=$(ping -I tun0 -c 3 -W 2 -w 8 -q "$gw" 2>/dev/null | ping_parse | awk '{print $1}')
+    case "$out" in ''|-|0) echo - ;; *) echo "$out" ;; esac
+}
+
+# Whether the tunnel really works: ping the tunnel gateway via tun0 (the
+# tun0 subnet .1, OpenVPN server address). Address presence is not enough
+# -- with persist-tun the address survives a dead tunnel (fallback never
+# fired, LAN down 4 minutes, measured).
+tun_up() {
+    local gw
+    gw=$(ip -4 addr show tun0 2>/dev/null | awk '/inet / { split($2, a, "/"); split(a[1], o, "."); print o[1] "." o[2] "." o[3] ".1"; exit }')
+    [ -n "$gw" ] || return 1
+    ping -I tun0 -c 2 -W 2 -w 6 "$gw" >/dev/null 2>&1
+}
+
+write_if_changed() {  # $1=file $2=content; returns 0 when changed
+    [ "$(cat "$1" 2>/dev/null)" = "$2" ] && return 1
+    printf '%s\n' "$2" > "$1.tmp" && mv -f "$1.tmp" "$1"; return 0
+}
+
+# Set exit-nodes to "$1 first + other same-country candidates by latency";
+# on change, let procd rebuild the easytier instance.
+set_exit_nodes() {  # $1=first mesh_ip $2=candidate rows (filtered)
+    local iso rest
+    iso=$(echo "$2" | awk -v ip="$1" '$3 == ip { print $2; exit }')
+    rest=$(echo "$2" | exitsel_valid | awk -v ip="$1" -v iso="$iso" '$3 != ip && $2 == iso { print $5, $3 }' | sort -n | awk '{ printf " %s", $2 }')
+    if write_if_changed "$RUN/exit-nodes" "$1$rest"; then
+        /etc/init.d/freewrt-rmesh start >/dev/null 2>&1   # procd diffs per instance: only easytier with a changed command line rebuilds
+        return 0
+    fi
+    return 1
+}
+
+# On a round where the exit does not change, also compare transport mode:
+# tun0 direct vs via mesh (possibly borrowing a better line). Only for
+# **node** exits -- residential exits are mesh-only, no second path. Not on
+# a switch round: measurements on both sides are unsettled right after.
+transport_tick() {  # $1=current exit mesh_ip $2=candidate rows $3=last switch epoch $4=tun0 down-since epoch $5=auto
+    local cur="$1" cands="$2" last="$3" down="$4" auto="$5" mode
+    # After a mesh exit is installed, if the et-mesh interface is recreated
+    # (reconcile retries before a new secret takes effect, or a service
+    # restart after a network flap), the kernel drops the main-table
+    # fallback routes bound to the old interface (0.0.0.0/1, 128.0.0.0/1
+    # dev et-mesh), while split-routing state (table 100 and marking rules)
+    # stays -- foreign traffic finds no tunnel fallback route, falls back
+    # to the WAN default route in the clear, and the mode file still says
+    # mesh. Reproduced on a test router. OpenVPN restores its route pair
+    # via its route-up hook; mesh has no equivalent hook, so check here
+    # every tick (60 s): freewrt-egress mesh is idempotent retry+verify,
+    # cheap.
+    if [ "$(cat "$RUN/exit-mode" 2>/dev/null)" = mesh ] \
+       && ! { ip route show 2>/dev/null | grep -q "^0.0.0.0/1 dev et-mesh" \
+              && ip route show 2>/dev/null | grep -q "^128.0.0.0/1 dev et-mesh"; }; then
+        /usr/sbin/freewrt-egress mesh && log "mesh 兜底路由自愈：主表缺 et-mesh 兜底路由（网卡大概率被重建过），已重新装上"
+    elif [ "$(cat "$RUN/exit-mode" 2>/dev/null)" = mesh ]; then
+        # Mesh mode has no tun0, and LuCI on deployed routers cannot toggle
+        # split rules on the spot. If the split_tunnel switch and reality
+        # (direct-marking rule present or not) disagree, re-run
+        # freewrt-egress mesh; it drives splitting from split_tunnel.
+        local want have=0
+        want=$(uci -q get freewrt.vpn.split_tunnel || echo 1)
+        ip rule 2>/dev/null | grep -q "fwmark 0x200 lookup 100" && have=1
+        if [ "$want" != "$have" ]; then
+            /usr/sbin/freewrt-egress mesh && log "分流开关自愈：split_tunnel=$want 与实际规则不一致，已按开关重新驱动分流"
+        fi
+    fi
+    # auto=1 (auto-region): no tun0 to compare; candidate unchanged means
+    # nothing to do -- except self-healing: OpenVPN is actively stopped only
+    # at candidate-switch time (cmd_tick switch branch), and the stay path
+    # used to check nothing. Measured: an old watchdog once restarted
+    # OpenVPN, the candidate never changed, every round took stay, and
+    # OpenVPN ran pointlessly until manually stopped. The watchdog now
+    # treats mesh mode as healthy, but keep an independent self-heal here
+    # rather than trusting that fix never regresses.
+    if [ "$auto" = 1 ]; then
+        pgrep -f '/usr/sbin/openvpn' >/dev/null 2>&1 && {
+            /etc/init.d/freewrt-vpn stop >/dev/null 2>&1
+            log "mesh 主路下发现 OpenVPN 还在跑（自愈：停掉）"
+        }
+        echo "$cur - 0 $last $down - 0" > "$STATE"; return 0
+    fi
+    mode=$(cat "$RUN/exit-mode" 2>/dev/null || echo ovpn)
+    if [ "$(ovpn_mode_transport "$mode" "$(tun_up && echo 1 || echo 0)")" = to-ovpn ]; then
+        /usr/sbin/freewrt-egress ovpn && log "OpenVPN 隧道已恢复，形态 mesh → ovpn（OpenVPN 模式默认只走 OpenVPN）"
+    fi
+    echo "$cur - 0 $last $down - 0" > "$STATE"
+}
+
+cmd_tick() {
+    local sel auto cands off cur cand cnt last down now row kind iso ip host code server mode
+    # Regions and server lists only from provider regions: no function or empty return means do nothing.
+    mkdir -p "$RUN"
+    "$PROVIDER_BIN" regions > "$RUN/regions.json.tmp" 2>/dev/null
+    if ! regions_valid "$RUN/regions.json.tmp"; then
+        rm -f "$RUN/regions.json.tmp" "$RUN/regions.json"
+        return 0
+    fi
+    mv -f "$RUN/regions.json.tmp" "$RUN/regions.json"
+    # Selected region: freewrt.vpn.server may be a region code (jp) or a
+    # server name (jp1.example.com); first label minus trailing digits is
+    # the region code.
+    sel=$(code2iso "$(uci -q get freewrt.vpn.server | cut -d. -f1 | sed 's/[0-9]*$//')")
+    auto=$(uci -q get freewrt.vpn.auto_region); [ "$auto" = 1 ] || auto=0
+    # Only work while the mesh runs; otherwise clear our runtime files and fall back to the user's choice
+    if [ ! -s "$RUN/exits.json" ] || ! ip link show et-mesh >/dev/null 2>&1; then
+        cmd_reset quiet; return 0
+    fi
+    now=$(date +%s)
+    # User changed region or toggled auto-region: previous selection is
+    # void; re-pick immediately as a first pick, no damping (otherwise
+    # OpenVPN keeps the old node up to 30 minutes, measured).
+    local selkey="$sel/$auto"
+    if [ "$(cat "$RUN/exitsel.sel" 2>/dev/null)" != "$selkey" ]; then
+        rm -f "$STATE"
+        printf '%s\n' "$selkey" > "$RUN/exitsel.sel"
+    fi
+    read -r cur cand cnt last down tcand tcnt < "$STATE" 2>/dev/null
+    cur=${cur:--}; cand=${cand:--}; cnt=${cnt:-0}; last=${last:-0}; down=${down:-0}
+    tcand=${tcand:--}; tcnt=${tcnt:-0}
+    off=$(offered "$RUN/regions.json")
+    cands=$(candidates | exitsel_filter "$auto" "$sel" "$off")
+    # Snapshot for freewrt-exitsel backups (freewrt-vpn takes same-region backups when generating OpenVPN config, no extra ping round)
+    printf '%s\n' "$cands" > "$RUN/candidates"
+
+    # OpenVPN down over 60 s: mesh fallback immediately, no damping.
+    # Skipped entirely under auto=1: that mode never builds OpenVPN, so no
+    # tun0 is normal, not an outage.
+    if [ "$auto" != 1 ]; then
+        local tunok=0
+        tun_up && tunok=1
+        if [ "$tunok" = 1 ]; then down=0; elif [ "$down" = 0 ]; then down=$now; fi
+        # Re-check the OpenVPN server every round: gone from the exit
+        # directory, or tunnel down 60 s, switch to another same-region
+        # server at once (no damping, current exit unchanged, only the
+        # tunnel server changes).
+        if [ -s "$RUN/ovpn-server" ]; then
+            local bad=0 chk newsrv oldsrv
+            oldsrv=$(cat "$RUN/ovpn-server")
+            [ "$down" != 0 ] && bad=$((now - down))
+            local rcode; rcode=$(cat "$RUN/region" 2>/dev/null || iso2code "$sel")
+            chk=$(echo "$cands" | ovpn_server_check "$oldsrv" "$bad" "$rcode" \
+                "$(cat "$RUN/ovpn-miss" 2>/dev/null || echo 0)" \
+                "$(region_remotes "$RUN/regions.json" "$rcode")")
+            case "$chk" in
+                miss\ *) echo "${chk#miss }" > "$RUN/ovpn-miss" ;;
+                replace\ *)
+                    rm -f "$RUN/ovpn-miss"
+                    newsrv=${chk#replace }
+                    write_if_changed "$RUN/ovpn-server" "$newsrv"
+                    log "OpenVPN 服务器复核：${oldsrv} → ${newsrv}（隧道不通 ${bad}s，或已不在出口目录）"
+                    /etc/init.d/freewrt-vpn restart >/dev/null 2>&1
+                    down=0
+                    echo "$cur $cand $cnt $last $down $tcand $tcnt" > "$STATE"; return 0 ;;
+            esac
+        fi
+        if [ "$down" != 0 ] && [ $((now - down)) -ge 60 ]; then
+            ip=$(echo "$cands" | exitsel_valid | sort -k5 -n | awk 'NR==1 { print $3 }')
+            if [ -n "$ip" ] && [ "$(cat "$RUN/exit-mode" 2>/dev/null)" != mesh ]; then
+                set_exit_nodes "$ip" "$cands"
+                sleep 15
+                /usr/sbin/freewrt-egress mesh && log "OpenVPN 断开 $((now - down)) 秒，兜底改走组网出口 $ip"
+            fi
+            echo "$cur $cand $cnt $last $down $tcand $tcnt" > "$STATE"; return 0
+        fi
+    fi
+
+    # In OpenVPN mode a residential current exit (picked by an old version, or just switched back from auto): treat as unpicked, switch to a node this round, no 30-minute damping
+    if [ "$auto" != 1 ] && [ "$cur" != - ]; then
+        case "$cur" in
+            10.99.0.*) ;;
+            *) log "OpenVPN 模式不用家宽出口 $cur，改选节点"; cur=- ;;
+        esac
+    fi
+    local seed
+    seed=$(mac_seed)
+    local steady=0
+    [ "$auto" != 1 ] && tun_up && steady=1
+    set -- $(echo "$cands" | exitsel_pick "$cur" "$cand" "$cnt" "$last" "$now" "$seed" "$steady")
+    case "$1" in
+        none)  echo "$cur - 0 $last $down $tcand $tcnt" > "$STATE"; return 0 ;;
+        count) echo "$cur $2 $3 $last $down $tcand $tcnt" > "$STATE"; return 0 ;;
+        stay)  transport_tick "$cur" "$cands" "$last" "$down" "$auto"; return 0 ;;
+    esac
+
+    # switch
+    row=$(echo "$cands" | awk -v ip="$2" '$3 == ip { print; exit }')
+    set -- $row
+    kind=$1; iso=$2; ip=$3; host=$4
+    code=$(iso2code "$iso")
+    local lastsw; lastsw=$now; [ "$cur" = "-" ] && lastsw=0
+    if [ "$auto" = 1 ]; then
+        # Auto-region: node or residential, always mesh; the OpenVPN main
+        # channel is not built -- actively stopped, not ignored, so it does
+        # not waste memory/connections. Losing contact moves to the next
+        # candidate (the normal exitsel_pick re-pick loop: unmeasurable or
+        # high-loss candidates never qualify); never fall back to OpenVPN.
+        # ovpn-server/region must be deleted, not merely not written: stale
+        # values from before auto was enabled are old connect targets nobody
+        # should use. Measured: exitsel stopped OpenVPN, 11 s later a
+        # watchdog saw no tun0, called it a dead tunnel, restarted
+        # freewrt-vpn, and resolve_connect_server read the stale files and
+        # reconnected OpenVPN. The watchdog now recognizes mesh mode; remove
+        # this hazard too -- two independent lines of defense.
+        rm -f "$RUN/ovpn-server" "$RUN/region"
+        set_exit_nodes "$ip" "$cands"
+        echo "$ip - 0 $lastsw $down - 0" > "$STATE"
+        log "出口：${cur} → ${ip}（${kind} ${iso} ${host}），mesh 主路，OpenVPN 不连"
+        pgrep -f '/usr/sbin/openvpn' >/dev/null 2>&1 && /etc/init.d/freewrt-vpn stop >/dev/null 2>&1
+        sleep 15; /usr/sbin/freewrt-egress mesh
+        return 0
+    fi
+    local remotes suffix
+    remotes=$(region_remotes "$RUN/regions.json" "$code")
+    suffix=$(host_suffix "$(echo "$remotes" | cut -d, -f1)")
+    if [ "$kind" = node ] && [ "$host" != "-" ]; then
+        server=$(server_name "$host" "$suffix"); mode=ovpn
+    else
+        # Residential: OpenVPN connects to the fastest same-region node (else first remotes entry, else region cluster name); traffic goes via mesh to the residential exit
+        server=$(echo "$cands" | exitsel_valid | awk -v iso="$iso" '$1 == "node" && $2 == iso && $4 != "-" { print $5, $4 }' | sort -n | awk 'NR==1 { print $2 }')
+        if [ -n "$server" ]; then
+            server=$(server_name "$server" "$suffix")
+        else
+            server=$(echo "$remotes" | cut -d, -f1)
+            [ -n "$server" ] || server="$code$suffix"
+        fi
+        mode=mesh
+    fi
+    local vpn_changed=0
+    write_if_changed "$RUN/region" "$code" && vpn_changed=1
+    write_if_changed "$RUN/ovpn-server" "$server" && vpn_changed=1
+    set_exit_nodes "$ip" "$cands"
+    # First pick (current -: mesh just started or region just changed) does
+    # not start the 30-minute cooldown -- direct paths are usually not up
+    # yet and measurements are off; a bad pick must be correctable within
+    # 3 rounds (a first pick once stuck at 434 ms for half an hour).
+    echo "$ip - 0 $lastsw $down - 0" > "$STATE"
+    log "出口：${cur} → ${ip}（${kind} ${iso} ${host}），OpenVPN → ${server}，形态 ${mode}"
+    [ "$vpn_changed" = 1 ] && /etc/init.d/freewrt-vpn restart >/dev/null 2>&1
+    if [ "$mode" = mesh ]; then sleep 15; /usr/sbin/freewrt-egress mesh; else /usr/sbin/freewrt-egress ovpn; fi
+}
+
+# Tick single-instance lock: mkdir + pid, not flock -- tick restarts
+# freewrt-vpn, whose background subshell (tun0 wait loop, up to 300 s)
+# would inherit the flock fd and hold the lock for minutes. Dead holder, or
+# a lock dir with no pid for over 5 minutes, is stale and cleared. A live
+# holder also has a cap (TICK_MAX_HOLD): freewrt-daemon's 120 s timeout
+# only kills freewrt-rmesh; a stuck tick becomes an orphan holding the lock
+# (a router in the field lost automatic exit selection for 16 days this
+# way). The cap must exceed one normal round's worst case: 120 s lock wait
+# + freewrt-vpn restart (its own 300 s cap) + sleep 15.
+TICK_MAX_HOLD="${FREEWRT_EXITSEL_MAX_HOLD:-600}"
+
+# Seconds a process has run; 0 if absent. Boot clock, not lock dir mtime: system time jumps forward at NTP sync after boot
+proc_age() {
+    local st up
+    st=$(sed 's/^.*) //' "/proc/$1/stat" 2>/dev/null | awk '{ print $20 }')   # field 22 starttime, units of 1/100 s
+    up=$(cut -d. -f1 /proc/uptime 2>/dev/null)
+    [ -n "$st" ] && [ -n "$up" ] && awk -v s="$st" -v u="$up" 'BEGIN { printf "%d\n", u - s / 100 }' || echo 0
+}
+
+proc_tree() {  # $1 and all descendant pids, space-separated (parents first)
+    cat /proc/[0-9]*/stat 2>/dev/null | sed -n 's/^\([0-9]*\) (.*) [A-Za-z] \([0-9]*\) .*/\1 \2/p' | awk -v root="$1" '
+        { kids[$2] = kids[$2] " " $1 }
+        END { q[1] = root; n = 1
+              for (i = 1; i <= n; i++) { printf "%s ", q[i]; m = split(kids[q[i]], k, " "); for (j = 1; j <= m; j++) q[++n] = k[j] } }'
+}
+
+tick_lock() {  # $1 = max seconds to wait (0 = do not wait)
+    local d="$RUN/exitsel.lock.d" i=0 p
+    mkdir -p "$RUN"
+    while ! mkdir "$d" 2>/dev/null; do
+        p=$(cat "$d/pid" 2>/dev/null)
+        if [ -n "$p" ] && ! kill -0 "$p" 2>/dev/null; then rm -rf "$d"; continue; fi
+        if [ -z "$p" ] && [ $(( $(date +%s) - $(date -r "$d" +%s 2>/dev/null || date +%s) )) -gt 300 ]; then rm -rf "$d"; continue; fi
+        if [ -n "$p" ] && [ "$(proc_age "$p")" -gt "$TICK_MAX_HOLD" ]; then
+            # The pid may have been reused: kill only a real freewrt-exitsel, otherwise just clear the lock
+            if tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -q 'freewrt-exitsel'; then
+                log "上一轮 tick（pid $p）卡住超过 ${TICK_MAX_HOLD} 秒，结束它"
+                kill -9 $(proc_tree "$p") 2>/dev/null
+            fi
+            # Clear only if it is still the same lock: with several waiters, do not delete another's fresh lock
+            [ "$(cat "$d/pid" 2>/dev/null)" = "$p" ] && rm -rf "$d"
+            continue
+        fi
+        [ "$i" -ge "$1" ] && return 1
+        sleep 1; i=$((i + 1))
+    done
+    echo $$ > "$d/pid"
+    trap 'rm -rf "$RUN/exitsel.lock.d"' EXIT
+    return 0
+}
+
+cmd_reset() {  # clear selection, back to user's choice (quiet: only act if files exist)
+    local had=0
+    for f in ovpn-server region exit-nodes exitsel.state exitsel.sel candidates ovpn-miss; do [ -e "$RUN/$f" ] && had=1 && rm -f "$RUN/$f"; done
+    [ "$(cat "$RUN/exit-mode" 2>/dev/null)" = mesh ] && /usr/sbin/freewrt-egress ovpn
+    [ "$1" = quiet ] && [ "$had" = 0 ] && return 0
+    log "已清除出口选择，回到用户所选地区"
+}
+
+case "$1" in
+    tick)
+        # Scheduled calls (freewrt-rmesh) use --if-idle: skip if a round is running; default (LuCI toggle background call) waits for it
+        if [ "$2" = --if-idle ]; then tick_lock 0 || { log "上一轮 tick 还在跑，跳过这一轮"; exit 0; }
+        else tick_lock 120 || { log "等上一轮 tick 超过 120 秒，放弃这一轮"; exit 0; }; fi
+        cmd_tick ;;
+    reset)  cmd_reset ;;
+    backups)
+        bcode=$(echo "${2%%.*}" | sed 's/[0-9]*$//')
+        cat "$RUN/candidates" 2>/dev/null | ovpn_backups "$2" "$(region_remotes "$RUN/regions.json" "$bcode" 2>/dev/null)" ;;
+    status) echo "state=$(cat "$STATE" 2>/dev/null) region=$(cat "$RUN/region" 2>/dev/null) ovpn-server=$(cat "$RUN/ovpn-server" 2>/dev/null) exit-nodes=$(cat "$RUN/exit-nodes" 2>/dev/null) mode=$(cat "$RUN/exit-mode" 2>/dev/null)" ;;
+    *)      echo "用法: $0 tick|status|reset" >&2; exit 2 ;;
+esac

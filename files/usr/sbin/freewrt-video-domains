@@ -1,0 +1,383 @@
+#!/bin/sh
+# shellcheck disable=SC3043  # 'local' is supported by busybox ash on OpenWrt
+# freewrt-video-domains — manage the video_direct domain list
+#
+# Subcommands:
+#   enable              Merge sources, write dnsmasq include, reload dnsmasq
+#   disable             Remove dnsmasq include, reload dnsmasq, flush nft set
+#   refresh             Fetch remote list from GitHub, re-run enable
+#   status              Print status summary
+#   add <domain>        Add to local list
+#   remove <domain>     Remove from local list
+#   list                Print merged final list with source tags
+#   show-set            Dump current nft set contents
+#   parse-list <file>   (test hook) parse a list file to stdout
+#   merge               (test hook) print merged domain list
+#   validate-domain <d> (test hook) exit 0 if valid
+#   render-dnsmasq      (test hook) print dnsmasq include content
+#
+# Env:
+#   FREEWRT_VIDEO_ROOT    Override /etc /var paths (for bats)
+#   FREEWRT_VIDEO_MOCK    =1 to skip dnsmasq restart / nft / uci calls
+
+set -eu
+
+ROOT="${FREEWRT_VIDEO_ROOT:-}"
+MOCK="${FREEWRT_VIDEO_MOCK:-0}"
+
+CONF_DIR="${ROOT}/etc/freewrt"
+REMOTE="${CONF_DIR}/video-domains.remote"
+LOCAL="${CONF_DIR}/video-domains.local"
+DNSMASQ_DIR="${ROOT}/etc/dnsmasq.d"
+DNSMASQ_CONF="${DNSMASQ_DIR}/freewrt-video.conf"
+LOCK_FILE="${ROOT}/var/lock/freewrt-video.lock"
+LOG_FILE="${ROOT}/var/log/freewrt-video.log"
+
+NFT_SET="freewrt_video"
+NFT_FAMILY="inet"
+NFT_TABLE="fw4"
+
+# Addresses resolved from this list (source: UCI
+# freewrt.lists.video_url, see cmd_refresh; no public upstream) go
+# direct in BOTH directions, via @freewrt_video:
+#   forward (user in CN): @freewrt_video -> mark 0x200 -> WAN direct.
+#   reverse (user abroad): same mark -> local broadband direct.
+# Video stream servers must go direct: video is the largest traffic
+# class on this link and tunnelling it wastes tunnel bandwidth.
+# Why not rely on the CN route list: CDN scheduling addresses do not
+# always fall inside CN ranges; filling by domain is reliable.
+#
+# This was once reversed (reverse filled @freewrt_domestic into the
+# tunnel) after a report that a CN video service would not play: an
+# overseas IP fetching CN video segments can be refused by the CDN.
+# Direct in both directions is the current, deliberate choice with
+# that risk known. Rollback: uci set freewrt.vpn.video_direct=0.
+target_set() {
+    echo "$NFT_SET"
+}
+
+# No public upstream for this curated list: refresh only fetches when the
+# user configured freewrt.lists.video_url (legacy freewrt.vpn.video_url
+# still honoured). Otherwise the baked-in remote copy + local list stand.
+
+usage() {
+    cat <<EOF
+Usage: freewrt-video-domains {enable|disable|refresh|status|add|remove|list|show-set}
+       freewrt-video-domains {parse-list|merge|validate-domain|render-dnsmasq}  (test hooks)
+EOF
+    exit 2
+}
+
+# The tr below must use ranges, not tr '[:upper:]' '[:lower:]':
+# BusyBox tr does not know character classes and maps the literal
+# characters [ : u p p e r onto [ : l o w e r, so u->l and p->w.
+# Measured: apdcdn->awdcdn, vpic->vwic, pgdt->wgdt, puui->wlli,
+# soku->sokl; every domain containing p or u was silently renamed and
+# video split-routing never matched it. ShellCheck SC2018/SC2019
+# suggests the class form; that is exactly the trap, do not follow it.
+# shellcheck disable=SC2018,SC2019
+parse_list() {
+    local file="$1"
+    [ -f "$file" ] || return 0
+    sed -e 's/#.*$//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "$file" \
+        | awk 'NF' \
+        | tr 'A-Z' 'a-z'
+}
+
+validate_domain() {
+    local d="$1"
+    case "$d" in
+        ""|.*|*.|*..*|-*|*-|*[!a-z0-9.-]*) return 1 ;;
+    esac
+    case "$d" in
+        *.*) return 0 ;;
+        *)   return 1 ;;
+    esac
+}
+
+merge() {
+    {
+        parse_list "$REMOTE"
+        parse_list "$LOCAL"
+    } | awk 'NF && !seen[$0]++'
+}
+
+log() {
+    mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null || true
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" >> "$LOG_FILE" 2>/dev/null || true
+    [ "$MOCK" = "1" ] || logger -t freewrt-video "$*" 2>/dev/null || true
+}
+
+acquire_lock() {
+    mkdir -p "$(dirname "$LOCK_FILE")" 2>/dev/null || true
+    local wait=0
+    while [ -f "$LOCK_FILE" ]; do
+        local age
+        age=$(( $(date +%s) - $(date -r "$LOCK_FILE" +%s 2>/dev/null || echo 0) ))
+        if [ "$age" -gt 120 ]; then
+            log "Removing stale lock (${age}s old)"
+            rm -f "$LOCK_FILE"
+            break
+        fi
+        wait=$((wait + 1))
+        [ "$wait" -ge 60 ] && { log "Timeout waiting for lock"; return 1; }
+        sleep 1
+    done
+    echo $$ > "$LOCK_FILE"
+}
+
+release_lock() {
+    rm -f "$LOCK_FILE" 2>/dev/null || true
+}
+
+uci_get() {
+    if [ "$MOCK" = "1" ]; then
+        case "$1" in
+            freewrt.vpn.video_direct) echo "${FREEWRT_VIDEO_DIRECT:-1}" ;;
+            freewrt.vpn.split_mode)   echo "${FREEWRT_SPLIT_MODE:-forward}" ;;
+            freewrt.lists.video_url)  echo "${FREEWRT_VIDEO_URL:-}" ;;
+            freewrt.vpn.video_url)    echo "${FREEWRT_VIDEO_LEGACY_URL:-}" ;;
+            freewrt.vpn.video_last_refresh) echo "" ;;
+            *) echo "" ;;
+        esac
+    else
+        uci get "$1" 2>/dev/null || echo ""
+    fi
+}
+
+ensure_dnsmasq_confdir() {
+    # Inline /etc/dnsmasq.d/freewrt-video.conf into /etc/dnsmasq.conf with a
+    # begin/end marker block so dnsmasq picks up our nftset rules without
+    # needing conf-dir=/etc/dnsmasq.d/ — that path lives outside procd's
+    # ujail mount set on OpenWrt 25, causing dnsmasq to crash-loop with
+    # "cannot access directory /etc/dnsmasq.d/" → DHCP/DNS go dark.
+    # Idempotent: each run strips the previous block plus any stale
+    # conf-dir=/etc/dnsmasq.d/ line, then re-emits a fresh block.
+    local main_conf="${ROOT}/etc/dnsmasq.conf"
+    [ -f "$main_conf" ] && [ -f "$DNSMASQ_CONF" ] || return 0
+    sed -i -e "/^# === freewrt-video-domains BEGIN/,/^# === freewrt-video-domains END/d" \
+           -e '\|^conf-dir=/etc/dnsmasq.d/|d' \
+           "$main_conf"
+    {
+        echo
+        echo "# === freewrt-video-domains BEGIN — managed; do not edit ==="
+        cat "$DNSMASQ_CONF"
+        echo "# === freewrt-video-domains END ==="
+    } >> "$main_conf"
+    log "Inlined $DNSMASQ_CONF into $main_conf (marker block)"
+}
+
+cmd_enable() {
+    local enabled
+    enabled=$(uci_get freewrt.vpn.video_direct)
+    [ "$enabled" = "1" ] || { log "video_direct disabled in UCI"; cmd_disable; return 0; }
+    # Active in both modes; the target set is the same (see target_set).
+    # On a mode switch, clear addresses the previous mode filled into
+    # @freewrt_video, or they keep the direct mark (in reverse mode that
+    # showed up as a video service working intermittently: one address
+    # in a /24 tunnelled, another direct).
+    if [ "$MOCK" != "1" ] && [ "$(target_set)" != "$NFT_SET" ]; then
+        nft flush set "$NFT_FAMILY" "$NFT_TABLE" "$NFT_SET" 2>/dev/null || true
+    fi
+    mkdir -p "$DNSMASQ_DIR"
+    render_dnsmasq > "${DNSMASQ_CONF}.new"
+    mv "${DNSMASQ_CONF}.new" "$DNSMASQ_CONF"
+    log "Wrote $DNSMASQ_CONF ($(merge | wc -l) domains)"
+    ensure_dnsmasq_confdir
+    if [ "$MOCK" != "1" ]; then
+        # Order matters, and ensure_target_set must not be skipped: if
+        # the nftset= target set is not in the live ruleset when dnsmasq
+        # starts, dnsmasq fails with "nftset inet fw4 freewrt_video
+        # Error: No such file or directory" and does not come up at all:
+        # LAN DNS goes dark. Prepare the set and routing first, restart
+        # dnsmasq last.
+        ensure_target_set
+        /usr/sbin/freewrt-vpn-routing reload 2>/dev/null || log "freewrt-vpn-routing reload failed"
+        ensure_target_set
+        /etc/init.d/dnsmasq restart 2>/dev/null || log "dnsmasq restart failed"
+    fi
+}
+
+# Create the target set if it is missing from the live ruleset (fw4
+# reload rebuilds it from the ruleset file; this covers the gap). If it
+# cannot be created, do not restart dnsmasq: losing video split-routing
+# beats losing LAN DNS.
+ensure_target_set() {
+    local set_name; set_name=$(target_set)
+    nft list set "$NFT_FAMILY" "$NFT_TABLE" "$set_name" >/dev/null 2>&1 && return 0
+    nft add set "$NFT_FAMILY" "$NFT_TABLE" "$set_name" \
+        '{ type ipv4_addr; flags interval; size 65536; }' 2>/dev/null \
+        && { log "created missing nft set $set_name (dnsmasq 会因为它不存在而整个起不来)"; return 0; }
+    log "⚠️ nft set $set_name 不存在且建不上，跳过 dnsmasq 重启（保住 LAN DNS）"
+    return 1
+}
+
+cmd_disable() {
+    rm -f "$DNSMASQ_CONF"
+    if [ "$MOCK" != "1" ]; then
+        /etc/init.d/dnsmasq restart 2>/dev/null || true
+        /usr/sbin/freewrt-vpn-routing reload 2>/dev/null || true
+        nft flush set "$NFT_FAMILY" "$NFT_TABLE" "$NFT_SET" 2>/dev/null || true
+    fi
+    log "Disabled video_direct"
+}
+
+cmd_status() {
+    local enabled mode rcount lcount last
+    enabled=$(uci_get freewrt.vpn.video_direct)
+    mode=$(uci_get freewrt.vpn.split_mode)
+    rcount=$(parse_list "$REMOTE" | wc -l)
+    lcount=$(parse_list "$LOCAL" | wc -l)
+    last=$(uci_get freewrt.vpn.video_last_refresh)
+    if [ -n "$last" ]; then
+        last=$(date -d "@$last" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo "$last")
+    else
+        last="never"
+    fi
+    cat <<EOF
+video_direct: $( [ "$enabled" = "1" ] && echo enabled || echo disabled )
+split_mode:   $mode
+target_set:   @$(target_set)  (direct in both directions: marked 0x200, goes via WAN)
+domains:      remote $rcount / local $lcount
+last_refresh: $last
+EOF
+}
+
+cmd_list() {
+    parse_list "$REMOTE" | while IFS= read -r d; do echo "remote $d"; done
+    parse_list "$LOCAL"  | while IFS= read -r d; do echo "local $d"; done
+}
+
+cmd_show_set() {
+    nft list set "$NFT_FAMILY" "$NFT_TABLE" "$NFT_SET" 2>/dev/null \
+        || echo "set $NFT_SET not present"
+}
+
+fetch_remote() {
+    local url="$1"
+    local out="$2"
+    if [ "$MOCK" = "1" ]; then
+        if [ "${FREEWRT_VIDEO_MOCK_CURL_OK:-0}" = "1" ] && [ -f "${FREEWRT_VIDEO_MOCK_CURL_PAYLOAD:-}" ]; then
+            cp "$FREEWRT_VIDEO_MOCK_CURL_PAYLOAD" "$out"
+            return 0
+        fi
+        return 1
+    fi
+    # OpenWrt busybox ships wget but not curl; prefer wget, fall back to curl.
+    # busybox wget only supports -q -T (timeout); no --tries.
+    # --no-check-certificate: some target CDNs (Fastly on raw.githubusercontent.com)
+    # have cert chains that busybox's built-in TLS fails to validate even when a
+    # real browser accepts them. The list is a public domain-names file, so
+    # skipping cert validation here is an acceptable trade for reliability.
+    if command -v wget >/dev/null 2>&1; then
+        wget -q -T 10 --no-check-certificate -O "$out" "$url"
+    elif command -v curl >/dev/null 2>&1; then
+        curl -sSL -k --max-time 10 --retry 1 "$url" -o "$out"
+    else
+        return 1
+    fi
+}
+
+cmd_refresh() {
+    acquire_lock || return 1
+    trap 'release_lock' EXIT INT TERM
+
+    # Source: UCI freewrt.lists.video_url (legacy freewrt.vpn.video_url
+    # honoured). Unconfigured: no fetch; the baked-in remote copy plus
+    # the local list stand.
+    local url urls
+    url=$(uci_get freewrt.lists.video_url)
+    [ -n "$url" ] || url=$(uci_get freewrt.vpn.video_url)
+    if [ -z "$url" ]; then
+        log "no freewrt.lists.video_url configured, keeping existing list"
+        release_lock
+        trap - EXIT INT TERM
+        return 0
+    fi
+    urls="$url"
+
+    local tmp="${REMOTE}.new" ok=0
+    for url in $urls; do
+        rm -f "$tmp"
+        if ! fetch_remote "$url" "$tmp"; then log "fetch failed: $url"; continue; fi
+        if [ ! -s "$tmp" ]; then log "fetch empty: $url"; continue; fi
+        ok=1; break
+    done
+    if [ "$ok" != 1 ]; then
+        rm -f "$tmp"
+        release_lock
+        trap - EXIT INT TERM
+        return 1
+    fi
+    mv "$tmp" "$REMOTE"
+    log "Fetched $(wc -l < "$REMOTE") lines from $url"
+
+    if [ "$MOCK" != "1" ]; then
+        uci set freewrt.vpn.video_last_refresh="$(date +%s)"
+        uci commit freewrt
+        if nft flush set "$NFT_FAMILY" "$NFT_TABLE" "$NFT_SET" 2>/dev/null; then
+            log "Flushed nft set $NFT_SET"
+        else
+            log "nft flush skipped"
+        fi
+    fi
+
+    cmd_enable
+    release_lock
+    trap - EXIT INT TERM
+}
+
+cmd_add() {
+    local d="$1"
+    validate_domain "$d" || { echo "invalid domain: $d" >&2; return 1; }
+    acquire_lock || return 1
+    touch "$LOCAL"
+    if ! grep -qxF "$d" "$LOCAL"; then
+        echo "$d" >> "$LOCAL"
+        log "Added local: $d"
+    fi
+    release_lock
+    [ "$MOCK" = "1" ] || cmd_enable
+}
+
+cmd_remove() {
+    local d="$1"
+    acquire_lock || return 1
+    if [ -f "$LOCAL" ]; then
+        local tmp="${LOCAL}.tmp"
+        grep -vxF "$d" "$LOCAL" > "$tmp" || true
+        mv "$tmp" "$LOCAL"
+        log "Removed local: $d"
+    fi
+    release_lock
+    [ "$MOCK" = "1" ] || cmd_enable
+}
+
+render_dnsmasq() {
+    local set
+    set=$(target_set)
+    echo "# /etc/dnsmasq.d/freewrt-video.conf"
+    echo "# Auto-generated by freewrt-video-domains; DO NOT EDIT"
+    echo "# target set @$set (forward = direct / reverse = via tunnel; see the header comment)"
+    echo ""
+    merge | while IFS= read -r d; do
+        [ -z "$d" ] && continue
+        echo "nftset=/${d}/4#${NFT_FAMILY}#${NFT_TABLE}#${set}"
+    done
+}
+
+case "${1:-}" in
+    enable)           cmd_enable ;;
+    disable)          cmd_disable ;;
+    refresh)          cmd_refresh ;;
+    status)           cmd_status ;;
+    list)             cmd_list ;;
+    show-set)         cmd_show_set ;;
+    add)              shift; [ $# -ge 1 ] || usage; cmd_add "$1" ;;
+    remove)           shift; [ $# -ge 1 ] || usage; cmd_remove "$1" ;;
+    parse-list)       shift; [ $# -ge 1 ] || usage; parse_list "$1" ;;
+    validate-domain)  shift; [ $# -ge 1 ] || usage; validate_domain "$1" ;;
+    merge)            merge ;;
+    render-dnsmasq)   render_dnsmasq ;;
+    *) usage ;;
+esac

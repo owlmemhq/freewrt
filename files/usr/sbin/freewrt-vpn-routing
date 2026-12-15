@@ -1,0 +1,819 @@
+#!/bin/sh
+# Split tunneling: domestic IPs go direct, foreign IPs go through VPN
+# Integrates with OpenWrt fw4 via nftables include to survive firewall reloads
+
+CONF_DIR="/etc/freewrt/country-ips"
+NFT_RULES="/etc/nftables.d/freewrt-split.nft"
+TABLE_ID=100
+MARK_DIRECT=0x200
+LOCK_FILE="/tmp/freewrt-routing.lock"
+
+acquire_lock() {
+    local wait=0
+    while [ -f "$LOCK_FILE" ]; do
+        # Stale lock check (>120s)
+        if [ -f "$LOCK_FILE" ]; then
+            local lock_age=$(( $(date +%s) - $(date -r "$LOCK_FILE" +%s 2>/dev/null || echo 0) ))
+            if [ "$lock_age" -gt 120 ]; then
+                logger -t freewrt-routing "Removing stale lock (${lock_age}s old)"
+                rm -f "$LOCK_FILE"
+                break
+            fi
+        fi
+        wait=$((wait + 1))
+        if [ "$wait" -ge 60 ]; then
+            logger -t freewrt-routing "Timeout waiting for lock"
+            return 1
+        fi
+        sleep 1
+    done
+    echo $$ > "$LOCK_FILE"
+}
+
+release_lock() {
+    rm -f "$LOCK_FILE"
+}
+
+get_current_country() {
+    cat "$CONF_DIR/current_country" 2>/dev/null || echo "cn"
+}
+
+get_wan_gateway() {
+    ip route | grep "^default" | grep -v tun0 | head -1 | awk '{print $3}'
+}
+
+get_wan_device() {
+    ip route | grep "^default" | grep -v tun0 | head -1 | awk '{print $5}'
+}
+
+get_server_country() {
+    local server
+    # When automatic region selection switches region, freewrt-exitsel
+    # writes /var/run/freewrt-rmesh/region (region code); reverse split
+    # routing takes the country from there
+    if [ -s /var/run/freewrt-rmesh/region ]; then cat /var/run/freewrt-rmesh/region; return; fi
+    server=$(uci get freewrt.vpn.server 2>/dev/null || echo "")
+    if [ -n "$server" ]; then
+        local country=$(echo "$server" | cut -d. -f1)
+        echo "$country"
+    else
+        echo ""
+    fi
+}
+
+# Ranges registered abroad but actually used in mainland CN (absent
+# from the country list; see populate_domestic_set). Only ranges that
+# are entirely mainland; the same provider's overseas ranges (e.g.
+# Alibaba Cloud 8.208.0.0/12) must not go in.
+cn_extra_cidrs() {
+    cat <<'CIDRS'
+8.128.0.0/10
+CIDRS
+}
+
+# Atomically replace freewrt_domestic contents with CIDRs from $1 plus
+# (if present) /etc/freewrt/force-cn-cidrs.txt.
+# Single nft -f with leading `flush` avoids stale elements surviving a
+# country switch (prior implementation assumed fw4 reload wiped the set,
+# which it doesn't reliably — seen e.g. 180.160.0.0/12 lingering under ca).
+# The supplementary force-cn file exists to cover overseas IP ranges that
+# must still reach via tun0 (Tencent Cloud HK/SG/US edges, etc.) so the
+# server at that edge sees a CN-source IP and doesn't region-block.
+# Returns 0 on success, 1 if post-check shows the set is not populated.
+populate_domestic_set() {
+    local src_file="$1"
+    local force_file="${FREEWRT_CONFIG_DIR:-/etc/freewrt}/force-cn-cidrs.txt"
+    local merged="/tmp/freewrt_nft_cidrs.txt"
+    local err_log="/tmp/freewrt_nft_batch.err"
+
+    # Collect all CIDRs to load into a single dedup list first, then feed
+    # nft in fixed-size chunks. On MT7628-class routers a 6k+ line single
+    # `nft -f` batch silently truncates partway through (netlink buffer /
+    # transaction size limits) — we were seeing 2327/6264 loaded. Splitting
+    # into ~500-line transactions keeps each well under the kernel cap and
+    # uses add-element semantics so no accidental flush mid-chunk.
+    grep -v "^#" "$src_file" | grep -v "^$" > "$merged"
+
+    # The country list assigns ranges by registration holder, so ranges
+    # registered abroad but used in mainland CN are missing. Field case:
+    # a router in mainland CN had domestic sites broken; Alibaba
+    # Cloud's mainland 8.128.0.0/10 (registered in the US) was not in the
+    # list, so domestic sites hosted there went into the US tunnel
+    # (handshake 7-44 ms became ~340 ms, seen from a US address). Add
+    # such ranges to the cn list: forward = direct, reverse = tunnel
+    # back to CN; either way they count as domestic.
+    case "$(basename "$src_file")" in
+        cn.txt) cn_extra_cidrs >> "$merged" ;;
+    esac
+
+    # Append supplementary force-cn CIDRs (Tencent overseas BGP etc.)
+    # — BUT only in the "overseas router + CN server" scenario. For a CN
+    # router the CIDRs are irrelevant (traffic already exits from CN). For
+    # an overseas router pointing at a non-CN server (e.g. a JP server),
+    # forcing Tencent overseas IPs through a non-CN tunnel would worsen
+    # the region check, not fix it.
+    local _rc _sc _srv
+    if [ "${FREEWRT_VPN_MOCK:-0}" = "1" ]; then
+        _rc="$FREEWRT_VPN_ROUTER_COUNTRY"
+        _srv="$FREEWRT_VPN_UCI_SERVER"
+    else
+        _rc=$(/usr/sbin/freewrt-country-ips get-country 2>/dev/null)
+        [ -z "$_rc" ] && _rc="$(uci -q get freewrt.vpn.country || echo cn)"
+        _srv=$(uci -q get freewrt.vpn.server 2>/dev/null)
+    fi
+    _sc=$(echo "$_srv" | cut -d. -f1)
+    if [ "$_rc" != "cn" ] && [ "$_sc" = "cn" ] && [ -r "$force_file" ]; then
+        grep -v "^#" "$force_file" | grep -v "^$" >> "$merged"
+    fi
+
+    # Flush once, then load in 500-line chunks.
+    if ! nft flush set inet fw4 freewrt_domestic 2>"$err_log"; then
+        logger -t freewrt-routing "nft flush failed: $(head -1 $err_log)"
+        rm -f "$merged" "$err_log"
+        return 1
+    fi
+
+    local total=$(wc -l < "$merged")
+    local loaded=0
+    local chunk=500
+    local offset=0
+    while [ "$offset" -lt "$total" ]; do
+        local batch="/tmp/freewrt_nft_chunk.nft"
+        sed -n "$((offset + 1)),$((offset + chunk))p" "$merged" | \
+            sed 's|^|add element inet fw4 freewrt_domestic { |;s|$| }|' > "$batch"
+        if nft -f "$batch" 2>>"$err_log"; then
+            loaded=$((loaded + $(wc -l < "$batch")))
+        else
+            logger -t freewrt-routing "nft chunk at offset $offset failed: $(tail -1 $err_log)"
+        fi
+        rm -f "$batch"
+        offset=$((offset + chunk))
+    done
+    rm -f "$merged" "$err_log"
+
+    logger -t freewrt-routing "freewrt_domestic loaded $loaded/$total CIDRs"
+
+    # Post-check: first CIDR from source must hit a set element.
+    # Catches silent partial-load scenarios where nft accepted some rules
+    # but not the early ones.
+    local first_ip
+    first_ip=$(grep -v "^#" "$src_file" | grep -v "^$" | head -1 | cut -d/ -f1)
+    if [ -n "$first_ip" ] && \
+       ! nft get element inet fw4 freewrt_domestic "{ $first_ip }" >/dev/null 2>&1; then
+        logger -t freewrt-routing "WARNING: post-populate check failed ($first_ip not in set)"
+        return 1
+    fi
+    return 0
+}
+
+# Whether gfw-only mode may take effect: the switch is on AND a real
+# blocked-domain list exists locally. If the list is missing (fresh
+# flash, not fetched yet) or under 1000 entries, fall back to the old
+# "domestic direct, everything else tunnel": otherwise @freewrt_gfw
+# never fills and every blocked site goes direct like an ordinary
+# foreign site, silently defeating the tunnel.
+gfw_mode_wanted() {
+    [ "$(uci get freewrt.vpn.gfw_only 2>/dev/null || echo 1)" = "1" ] || return 1
+    [ "$(grep -cE '^[a-z0-9][a-z0-9.-]*$' /etc/freewrt/gfwlist.txt 2>/dev/null || echo 0)" -ge 1000 ]
+}
+
+# Safety net: after installing gfw-only rules, confirm the DNS config
+# already has nftset= lines; if not, run dnsfix to add them now. Case:
+# after an update, DNS rendering ran first (when @freewrt_gfw did not
+# exist yet, so no nftset= lines were written) and this rule rewrite
+# ran second; until the next dnsfix, @freewrt_gfw stays empty and
+# blocked sites all go direct. dnsfix only rewrites the DNS fragment
+# and does not touch the tunnel or split rules, so it cannot loop back.
+ensure_gfw_dns() {
+    gfw_mode_wanted || return 0
+    [ "$(uci get freewrt.vpn.split_mode 2>/dev/null || echo forward)" = "reverse" ] && return 0
+    grep -q '^nftset=' /etc/freewrt/dnsmasq.d/gfwlist.conf 2>/dev/null && return 0
+    [ -x /etc/init.d/freewrt-vpn ] || return 0
+    logger -t freewrt-routing "被墙名单模式：DNS 片段里还没有 nftset 行，马上 dnsfix 补上"
+    /etc/init.d/freewrt-vpn dnsfix >/dev/null 2>&1 || true
+}
+
+enable_split() {
+    local country="${1:-$(get_current_country)}"
+    local mode="${2:-$(uci get freewrt.vpn.split_mode 2>/dev/null || echo "forward")}"
+
+    # For reverse mode, use VPN server country if no country specified via $1
+    if [ "$mode" = "reverse" ] && [ -z "$1" ]; then
+        local server_country
+        server_country=$(get_server_country)
+        if [ -n "$server_country" ]; then
+            country="$server_country"
+        fi
+    fi
+
+    local domestic_file="$CONF_DIR/${country}.txt"
+    local wan_gw=$(get_wan_gateway)
+    local wan_dev=$(get_wan_device)
+
+    if [ ! -f "$domestic_file" ]; then
+        local attempt=1
+        while [ $attempt -le 3 ]; do
+            logger -t freewrt-routing "No IP list for $country, downloading (attempt $attempt/3)..."
+            /usr/sbin/freewrt-country-ips update "$country" 2>/dev/null
+            [ -f "$domestic_file" ] && break
+            attempt=$((attempt + 1))
+            sleep 5
+        done
+    fi
+
+    if [ ! -f "$domestic_file" ]; then
+        logger -t freewrt-routing "Failed to get IP list for $country after 3 attempts"
+        return 1
+    fi
+
+    if [ -z "$wan_gw" ] || [ -z "$wan_dev" ]; then
+        logger -t freewrt-routing "Cannot find WAN gateway"
+        return 1
+    fi
+
+    # Skip firewall reload if same mode is already active with correct country.
+    # Require BOTH sets present so a sysupgrade from v1 (which only had
+    # freewrt_domestic) falls through to the full rewrite path and declares
+    # the new freewrt_video set.
+    if nft list set inet fw4 freewrt_domestic >/dev/null 2>&1 && \
+       nft list set inet fw4 freewrt_video >/dev/null 2>&1 && \
+       nft list set inet fw4 freewrt_gfw >/dev/null 2>&1; then
+        local current_has_mark=$(nft list chain inet fw4 freewrt_prerouting 2>/dev/null | grep -c "mark set")
+        local current_has_return=$(nft list chain inet fw4 freewrt_prerouting 2>/dev/null | grep -c "@freewrt_domestic return")
+        local current_has_video=$(nft list chain inet fw4 freewrt_prerouting 2>/dev/null | grep -c "@freewrt_video meta mark")
+        # The EasyTier peer-port exceptions must be part of the
+        # "already correct" test, or old rules stay on the chain forever
+        # and new rules never install after an upgrade while everything
+        # looks normal. Same lesson as want_video below.
+        local current_has_meshports=$(nft list chain inet fw4 freewrt_output 2>/dev/null | grep -c "dport 21480")
+        # Missing "packets to the router itself are not marked" must also
+        # force a rewrite: a new rule left out of this test never installs
+        # on updated routers.
+        local current_has_local=$(nft list chain inet fw4 freewrt_prerouting 2>/dev/null | grep -c "fib daddr type local return")
+        # Video addresses go direct in reverse mode too (see the reverse
+        # branch): it saves tunnel bandwidth, video being the largest
+        # traffic class. So no direction split here; both directions
+        # look only at the video_direct switch. (Checking the switch
+        # alone once made the fast path think stale rules were correct
+        # and skip the rewrite.)
+        local want_video=0
+        [ "$(uci get freewrt.vpn.video_direct 2>/dev/null || echo 1)" = "1" ] && want_video=1
+        local already_correct=0
+        if [ "$mode" = "reverse" ] && [ "$current_has_return" -gt 0 ] && [ "$current_has_mark" -gt 0 ]; then
+            already_correct=1
+        elif [ "$mode" = "forward" ] && [ "$current_has_return" -eq 0 ] && [ "$current_has_mark" -gt 0 ]; then
+            already_correct=1
+        fi
+        [ "$current_has_local" = "0" ] && already_correct=0
+        # Video-rule presence must match UCI intent; otherwise force rewrite.
+        if [ "$want_video" = "1" ] && [ "$current_has_video" = "0" ]; then
+            already_correct=0
+        elif [ "$want_video" = "0" ] && [ "$current_has_video" != "0" ]; then
+            already_correct=0
+        fi
+        # Reverse mode must have the EasyTier peer-port exceptions;
+        # missing means rewrite. (Forward mode's output chain ends with
+        # mark-everything-WAN anyway and needs neither.)
+        if [ "$mode" = "reverse" ] && [ "$current_has_meshports" = "0" ]; then
+            already_correct=0
+        fi
+        # Gfw-only mode: the forward rule shape must match gfw_only, else
+        # rewrite. Same lesson: a new rule left out of the fast-path test
+        # never installs on updated routers.
+        if [ "$mode" = "forward" ]; then
+            local want_gfw=0 current_has_gfw
+            gfw_mode_wanted && want_gfw=1
+            current_has_gfw=$(nft list chain inet fw4 freewrt_prerouting 2>/dev/null | grep -c "@freewrt_gfw ")
+            if [ "$want_gfw" = "1" ] && [ "$current_has_gfw" = "0" ]; then
+                already_correct=0
+            elif [ "$want_gfw" = "0" ] && [ "$current_has_gfw" != "0" ]; then
+                already_correct=0
+            fi
+        fi
+        if [ "$already_correct" = "1" ]; then
+            if ! populate_domestic_set "$domestic_file"; then
+                logger -t freewrt-routing "refresh failed, falling through to full rebuild"
+            else
+                ip route add default via "$wan_gw" dev "$wan_dev" table $TABLE_ID 2>/dev/null
+                ip rule del fwmark $MARK_DIRECT table $TABLE_ID 2>/dev/null
+                ip rule add fwmark $MARK_DIRECT table $TABLE_ID pri 100 2>/dev/null
+                local ip_count=$(grep -cv "^#\|^$" "$domestic_file" 2>/dev/null || echo 0)
+                logger -t freewrt-routing "Split tunnel refreshed: $country, mode=$mode ($ip_count IPs, direct via $wan_dev)"
+                ensure_gfw_dns
+                return 0
+            fi
+        fi
+    fi
+
+    # Write new nftables rules then firewall reload atomically replaces them.
+    # No pre-cleanup needed — fw4 reload rebuilds the entire table from
+    # /etc/nftables.d/*.nft, so old chains/sets are replaced in one shot.
+    mkdir -p /etc/nftables.d
+
+    if [ "$mode" = "reverse" ]; then
+        # Reverse: IPs in set → return (go through VPN), everything else → mark direct.
+        #
+        # History of the @freewrt_video mark rule in reverse mode (the
+        # direction changed twice; do not flip it again unrecorded):
+        #   1. A CN video service would not play, so the rule was removed
+        #      and the list filled @freewrt_domestic instead (mark 0x200
+        #      in reverse means local-broadband direct; the CDN refused
+        #      the overseas address, and one /24 half-tunnelled,
+        #      half-direct made pages intermittent).
+        #   2. Video stream servers must go direct to save tunnel
+        #      bandwidth, limited to addresses from the video-direct
+        #      list (freewrt-video-domains). The rule came back, placed
+        #      BEFORE the @freewrt_domestic return, or a video IP inside
+        #      a CN range returns into the tunnel first and this never
+        #      matches. The counter is deliberate: `ip route get` does
+        #      not run nft marking, so only the rule's own counter can
+        #      prove video really goes direct. freewrt_prerouting is a
+        #      prerouting/mangle base chain; every packet passes it, so
+        #      it counts real traffic (fw4 zone chains see handshakes).
+        # The "will not play" risk remains (CDN may refuse an overseas
+        # IP for CN video segments). Rollback: video_direct=0.
+        local video_rule=""
+        [ "$(uci get freewrt.vpn.video_direct 2>/dev/null || echo 1)" = "1" ] && \
+            video_rule="    ip daddr @freewrt_video counter meta mark set 0x200"
+        cat > "$NFT_RULES" << EOF
+set freewrt_domestic {
+    type ipv4_addr
+    flags interval
+    auto-merge
+}
+
+set freewrt_video {
+    type ipv4_addr
+    flags interval
+    size 65536
+}
+
+# Gfw-only mode (forward direction tunnels only blocked traffic by
+# default; see the forward ruleset below).
+# @freewrt_gfw: filled by dnsmasq as it resolves gfwlist domains
+# (render_gfwlist in /etc/init.d/freewrt-vpn writes the nftset= lines).
+# @freewrt_gfw_ip: blocked services reached by hard-coded address, no
+# DNS involved (currently Telegram's public ranges).
+# Declared in BOTH modes: if an nftset= target set is absent from the
+# live ruleset, dnsmasq fails to start and LAN DNS goes dark. For the
+# same reason disable_split does NOT delete these sets (an empty set is
+# harmless; deleting it breaks the next dnsmasq restart).
+set freewrt_gfw {
+    type ipv4_addr
+    size 65536
+}
+
+set freewrt_gfw_ip {
+    type ipv4_addr
+    flags interval
+    elements = { 91.105.192.0/23, 91.108.4.0/22, 91.108.8.0/22, 91.108.12.0/22, 91.108.16.0/22, 91.108.20.0/22, 91.108.56.0/22, 95.161.64.0/20, 149.154.160.0/20, 185.76.151.0/24 }
+}
+
+# Router-local traffic that must ride tun0 regardless of the "always WAN"
+# rule below. This set is
+# kept (a) to keep the chain code-path stable (freewrt_output references
+# @freewrt_force_tun0 in both forward and reverse heredocs) and (b) for
+# any future router-local daemon that needs forced-tunnel egress. Empty
+# by default; populate dynamically if you add a public-DNS or external
+# probe target that must bypass split-tunnel.
+set freewrt_force_tun0 {
+    type ipv4_addr
+    flags interval
+}
+
+# OpenVPN upstream server addresses. These must ALWAYS go via WAN: on
+# a reverse line the server itself is a domestic IP, so in reverse mode
+# it would hit the @freewrt_domestic return and be sent into tun0, its
+# own encrypted packets looping into the tunnel it has not built yet;
+# the tunnel then never establishes (measured: service restarting every
+# ~1.5 minutes). Same class of exception as the stubby DoT mark below.
+# Empty until an OpenVPN config exists; the rule then matches nothing.
+set freewrt_ovpn_upstream {
+    type ipv4_addr
+}
+
+chain freewrt_prerouting {
+    type filter hook prerouting priority mangle;
+    # Packets addressed to the router itself take no part in split
+    # routing (field case: PPPoE office router, domestic sites all
+    # unreachable). Return packets enter prerouting still addressed to
+    # the router's broadband address (NAT not yet undone); on a domestic
+    # public address the rules below mark them direct, and after NAT
+    # restoration the mark sends them via table 100, whose only route is
+    # back out the broadband port, so the LAN host never sees the reply.
+    # With a private WAN address (another router above) the three
+    # private-range returns below happened to cover this, hiding the bug.
+    fib daddr type local return
+    ip daddr 10.0.0.0/8 return
+    ip daddr 172.16.0.0/12 return
+    ip daddr 192.168.0.0/16 return
+${video_rule}
+    ip daddr @freewrt_domestic return
+    meta mark set 0x200
+}
+
+chain freewrt_output {
+    type route hook output priority mangle;
+    # NOTE: do NOT add 'oifname "tun0" return' here. The main routing
+    # table sends every non-private destination to tun0 (via the
+    # 0.0.0.0/1 + 128.0.0.0/1 pair installed by /etc/init.d/freewrt-vpn
+    # start_service), so on the
+    # first OUTPUT pass every router-originated packet has oifname=tun0
+    # before we get a chance to mark it. Returning here would skip the mark
+    # and blackhole all router-originated DNS/ICMP/HTTP to public IPs.
+    oifname "lo" return
+    ip daddr 10.0.0.0/8 return
+    ip daddr 172.16.0.0/12 return
+    ip daddr 192.168.0.0/16 return
+    # Router-local forced-tunnel targets: override the "always WAN" rule so
+    # any IP in the set rides tun0 even when "domestic" routing would WAN-direct it.
+    # Stays unmarked → main table → 0.0.0.0/1 dev tun0 → tunneled.
+    ip daddr @freewrt_force_tun0 return
+    # OpenVPN upstream always via WAN (see freewrt_ovpn_upstream above):
+    # the server is a domestic IP and would otherwise be sent into the
+    # tunnel by @freewrt_domestic, forming a loop. Must precede that
+    # return.
+    ip daddr @freewrt_ovpn_upstream meta mark set 0x200
+    # stubby DoT must go straight out WAN, not loop back through tun0. The
+    # DoT endpoint (port 994) is in @freewrt_domestic so would normally
+    # "return" here; force-mark port 994 first.
+    tcp dport 994 meta mark set 0x200
+    # EasyTier peers also always go via WAN: same loop as
+    # @freewrt_ovpn_upstream above. Peers include domestic addresses
+    # (other home routers, CN nodes); in reverse mode they would hit
+    # the @freewrt_domestic return below and be sent into the mesh, the
+    # tunnel's own packets looping into itself. Measured: 152 of 221
+    # dport=21480 connections had entered the tunnel, showing up on the
+    # relaying peer as sessions stuck in ConnectingDst.
+    # Cannot allowlist by IP like @freewrt_ovpn_upstream: p2p peer
+    # addresses are learned at runtime and cannot be enumerated. Match
+    # by port instead, like tcp dport 994 above:
+    #   21480       EasyTier peer listen port (router-to-router p2p)
+    #   65000-65499 mapped-listener range (see freewrt-rmesh
+    #               render_peers / rand_high_port)
+    # Output chain only: router-originated traffic, never LAN forwarding.
+    # Forward mode needs neither: its output chain ends mark-all-WAN.
+    meta l4proto { tcp, udp } th dport 21480 counter meta mark set 0x200
+    meta l4proto { tcp, udp } th dport 65000-65499 counter meta mark set 0x200
+${video_rule}
+    ip daddr @freewrt_domestic return
+    meta mark set 0x200
+}
+
+chain freewrt_postrouting {
+    type nat hook postrouting priority srcnat;
+    oifname "tun0" masquerade
+}
+EOF
+    else
+        # Forward (default): IPs in set → mark direct, everything else → VPN
+        # freewrt_video set is populated by dnsmasq-full at DNS resolve time and
+        # matches the same 0x200 mark → WAN direct path as freewrt_domestic.
+        local video_rule=""
+        if [ "$(uci get freewrt.vpn.video_direct 2>/dev/null || echo 1)" = "1" ]; then
+            video_rule="    ip daddr @freewrt_video counter meta mark set 0x200"
+        fi
+        # Gfw-only mode (freewrt.vpn.gfw_only, default 1): foreign sites
+        # that open directly from CN got slower through the VPN. The old
+        # rule was "domestic IP direct, everything else tunnel", so
+        # unblocked foreign sites (company sites, Apple/Microsoft
+        # downloads, game platform nodes) all detoured through the
+        # tunnel. Now inverted: only @freewrt_gfw (addresses resolved
+        # from blocked domains) and @freewrt_gfw_ip (blocked services
+        # without DNS, e.g. Telegram) tunnel; everything else is direct.
+        # Domestic ranges stay direct and are judged first (a blocked
+        # domain resolving to a domestic CDN also goes direct).
+        # Known holes, accepted: a newly blocked site not yet in the list
+        # will not open until the list updates; a device using encrypted
+        # DNS (browser secure DNS, Android Private DNS) hides its queries
+        # from the router, so @freewrt_gfw never fills for it. Rollback:
+        # uci set freewrt.vpn.gfw_only=0, then reload.
+        # Both returns carry counters: only the counter proves blocked
+        # traffic really entered the tunnel.
+        local forward_rules
+        if gfw_mode_wanted; then
+            forward_rules="    ip daddr @freewrt_domestic meta mark set 0x200 return
+${video_rule}
+    ip daddr @freewrt_gfw counter return
+    ip daddr @freewrt_gfw_ip counter return
+    meta mark set 0x200"
+        else
+            forward_rules="    ip daddr @freewrt_domestic meta mark set 0x200
+${video_rule}"
+        fi
+        cat > "$NFT_RULES" << EOF
+set freewrt_domestic {
+    type ipv4_addr
+    flags interval
+    auto-merge
+}
+
+set freewrt_video {
+    type ipv4_addr
+    flags interval
+    size 65536
+}
+
+# Gfw-only mode (forward direction tunnels only blocked traffic by
+# default; see the forward ruleset below).
+# @freewrt_gfw: filled by dnsmasq as it resolves gfwlist domains
+# (render_gfwlist in /etc/init.d/freewrt-vpn writes the nftset= lines).
+# @freewrt_gfw_ip: blocked services reached by hard-coded address, no
+# DNS involved (currently Telegram's public ranges).
+# Declared in BOTH modes: if an nftset= target set is absent from the
+# live ruleset, dnsmasq fails to start and LAN DNS goes dark. For the
+# same reason disable_split does NOT delete these sets (an empty set is
+# harmless; deleting it breaks the next dnsmasq restart).
+set freewrt_gfw {
+    type ipv4_addr
+    size 65536
+}
+
+set freewrt_gfw_ip {
+    type ipv4_addr
+    flags interval
+    elements = { 91.105.192.0/23, 91.108.4.0/22, 91.108.8.0/22, 91.108.12.0/22, 91.108.16.0/22, 91.108.20.0/22, 91.108.56.0/22, 95.161.64.0/20, 149.154.160.0/20, 185.76.151.0/24 }
+}
+
+# See forward-mode heredoc for rationale — keep in sync with that set.
+set freewrt_force_tun0 {
+    type ipv4_addr
+    flags interval
+}
+
+# See the reverse ruleset: OpenVPN upstream always via WAN. In forward
+# mode router-originated traffic defaults to WAN anyway; this makes it
+# explicit and guards against a server IP landing in
+# @freewrt_force_tun0.
+set freewrt_ovpn_upstream {
+    type ipv4_addr
+}
+
+chain freewrt_prerouting {
+    type filter hook prerouting priority mangle;
+    # Packets addressed to the router itself take no part in split
+    # routing (field case: PPPoE office router, domestic sites all
+    # unreachable). Return packets enter prerouting still addressed to
+    # the router's broadband address (NAT not yet undone); on a domestic
+    # public address the rules below mark them direct, and after NAT
+    # restoration the mark sends them via table 100, whose only route is
+    # back out the broadband port, so the LAN host never sees the reply.
+    # With a private WAN address (another router above) the three
+    # private-range returns below happened to cover this, hiding the bug.
+    fib daddr type local return
+    ip daddr 10.0.0.0/8 return
+    ip daddr 172.16.0.0/12 return
+    ip daddr 192.168.0.0/16 return
+${forward_rules}
+}
+
+chain freewrt_output {
+    type route hook output priority mangle;
+    # Router-originated traffic must ALWAYS take WAN, never the tunnel.
+    # In forward mode, LAN clients get the "domestic direct, rest via VPN"
+    # semantic through freewrt_prerouting. For packets the router itself
+    # emits (DNS upstream queries, NTP, update checks) we can't rely on
+    # the VPN server to SNAT them back — production servers often drop
+    # LAN-side source IPs sent over the tunnel. So default mark=0x200
+    # here routes everything via WAN. See reverse-mode note: the original
+    # 'oifname "tun0" return' preempted the mark and is removed.
+    #
+    # Exception: @freewrt_force_tun0 IPs. On
+    # networks that block outbound :443, WAN path is dead — force these
+    # into tun0 where :443 gets packaged inside stunnel :22.
+    oifname "lo" return
+    ip daddr 10.0.0.0/8 return
+    ip daddr 172.16.0.0/12 return
+    ip daddr 192.168.0.0/16 return
+    ip daddr @freewrt_force_tun0 return
+    ip daddr @freewrt_ovpn_upstream meta mark set 0x200
+${video_rule}
+    meta mark set 0x200
+}
+
+chain freewrt_postrouting {
+    type nat hook postrouting priority srcnat;
+    oifname "tun0" masquerade
+}
+EOF
+    fi
+
+    # Create firewall include script for VPN forward rules (runs on every fw4 reload)
+    mkdir -p /etc/freewrt
+    cat > /etc/freewrt/firewall-include.sh << 'FWEOF'
+#!/bin/sh
+# Insert VPN forwarding and MSS clamp rules into fw4 forward chain.
+# fw4 calls this on every reload. `nft insert rule` is NOT idempotent —
+# it appends regardless of an identical rule existing. Without the
+# delete-first pass below, fw4 reload (triggered by UCI commits,
+# wifi reload, upgrades, etc.) duplicated 4 rules every time. Witnessed
+# 2026-05-23 on WRT3200ACM: forward chain had 3× duplicate tun0 blocks.
+#
+# Strategy: walk forward chain with -a (print handles), match our four
+# signatures, delete by handle. Then insert fresh. nft's handle-based
+# delete is the only race-free way to dedupe.
+nft -a list chain inet fw4 forward 2>/dev/null | awk '
+    /iifname "tun0" oifname "br-lan" ct state established,related accept/ ||
+    /iifname "br-lan" oifname "tun0" accept/ ||
+    /(iifname|oifname) "tun0" tcp flags syn tcp option maxseg size set 1260/ {
+        match($0, /handle [0-9]+/); if (RLENGTH > 0) print substr($0, RSTART+7, RLENGTH-7)
+    }' | while read h; do
+        nft delete rule inet fw4 forward handle "$h" 2>/dev/null
+    done
+nft insert rule inet fw4 forward iifname "tun0" oifname "br-lan" ct state established,related accept 2>/dev/null
+nft insert rule inet fw4 forward iifname "br-lan" oifname "tun0" accept 2>/dev/null
+nft insert rule inet fw4 forward oifname "tun0" tcp flags syn tcp option maxseg size set 1260 2>/dev/null
+nft insert rule inet fw4 forward iifname "tun0" tcp flags syn tcp option maxseg size set 1260 2>/dev/null
+# When the exit form is mesh (egress via et-mesh), restore the allow /
+# NAT rules after an fw4 reload
+[ -x /usr/sbin/freewrt-egress ] && /usr/sbin/freewrt-egress apply-fw 2>/dev/null
+FWEOF
+    chmod +x /etc/freewrt/firewall-include.sh
+
+    # Register as fw4 include (idempotent)
+    if ! uci get firewall.freewrt_include >/dev/null 2>&1; then
+        uci set firewall.freewrt_include=include
+        uci set firewall.freewrt_include.type='script'
+        uci set firewall.freewrt_include.path='/etc/freewrt/firewall-include.sh'
+        uci set firewall.freewrt_include.fw4_compatible='1'
+        uci commit firewall
+    fi
+
+    # Apply atomically via nft — nft -f runs the whole input as one kernel
+    # transaction, so there is no "firewall gone" window that would drop LAN
+    # traffic mid-switch. fw4 reload (which was here before) took 2-5 seconds
+    # on small routers and was the cause of outage reports during mode toggles.
+    {
+        # delete-if-exists so we can reinstall cleanly
+        for c in freewrt_prerouting freewrt_output freewrt_postrouting; do
+            nft list chain inet fw4 $c >/dev/null 2>&1 && \
+                echo "delete chain inet fw4 $c"
+        done
+        for s in freewrt_domestic freewrt_video freewrt_gfw freewrt_gfw_ip; do
+            nft list set inet fw4 $s >/dev/null 2>&1 && \
+                echo "delete set inet fw4 $s"
+        done
+        # re-declare into the existing fw4 table
+        echo "table inet fw4 {"
+        cat "$NFT_RULES"
+        echo "}"
+    } | nft -f - 2>/tmp/freewrt-nft.err
+    if ! nft list set inet fw4 freewrt_domestic >/dev/null 2>&1; then
+        logger -t freewrt-routing "Failed to load nft rules (atomic apply): $(cat /tmp/freewrt-nft.err 2>/dev/null)"
+        rm -f "$NFT_RULES"
+        return 1
+    fi
+    # Re-run forward/MSS insert rules (idempotent with ct-based nft `insert`).
+    [ -x /etc/freewrt/firewall-include.sh ] && /etc/freewrt/firewall-include.sh 2>/dev/null
+
+    # Populate set atomically (flush + add in single nft -f, with post-check)
+    if ! populate_domestic_set "$domestic_file"; then
+        logger -t freewrt-routing "Failed to populate freewrt_domestic for $country"
+        return 1
+    fi
+
+    # Fill @freewrt_ovpn_upstream with the OpenVPN upstream addresses.
+    #
+    # Why here and not in the init script: the split rules and this
+    # exception must take effect at the same time. The moment split
+    # rules install, OpenVPN's own packets to its server (a domestic IP
+    # on a reverse line) would be sent by the @freewrt_domestic return
+    # into tun0, looping into the tunnel it has not built yet (measured:
+    # tunnel rebuilding, service restarting every ~1.5 minutes).
+    #
+    # No OpenVPN config yet: the set stays empty, the rule matches
+    # nothing.
+    populate_ovpn_upstream
+
+    # Policy route: marked domestic traffic bypasses VPN via WAN
+    ip route add default via "$wan_gw" dev "$wan_dev" table $TABLE_ID 2>/dev/null
+    ip rule del fwmark $MARK_DIRECT table $TABLE_ID 2>/dev/null
+    ip rule add fwmark $MARK_DIRECT table $TABLE_ID pri 100 2>/dev/null
+
+    local ip_count=$(grep -cv "^#\|^$" "$domestic_file" 2>/dev/null || echo 0)
+    logger -t freewrt-routing "Split tunnel enabled: $country, mode=$mode ($ip_count IPs, direct via $wan_dev)"
+    ensure_gfw_dns
+}
+
+# Fill @freewrt_ovpn_upstream with the OpenVPN server's A records.
+#
+# Only when /etc/freewrt/freewrt.ovpn exists (the main tunnel is
+# OpenVPN only); no config yet keeps the set empty and the rule
+# matching nothing.
+populate_ovpn_upstream() {
+    nft flush set inet fw4 freewrt_ovpn_upstream 2>/dev/null
+    [ -f /etc/freewrt/freewrt.ovpn ] || return 0
+
+    local host ips
+    host=$(sed -n 's/^remote \([^ ]*\) .*/\1/p' /etc/freewrt/freewrt.ovpn | head -1)
+    [ -n "$host" ] || return 0
+
+    # Resolve via the WAN-side resolver: dnsmasq may already point into
+    # the tunnel, which is not up yet.
+    ips=$(nslookup "$host" 2>/dev/null | \
+        awk '/^Address.*:/ && $NF ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ { print $NF }' | sort -u)
+    [ -n "$ips" ] || {
+        logger -t freewrt-routing "解析不出 OpenVPN 上游 $host — 例外集合留空，隧道可能建不起来"
+        return 0
+    }
+    for ip in $ips; do
+        nft add element inet fw4 freewrt_ovpn_upstream "{ $ip }" 2>/dev/null
+    done
+    logger -t freewrt-routing "OpenVPN 上游恒走 WAN: $(echo $ips | tr '\n' ' ')"
+}
+
+disable_split() {
+    # Clean up policy routing. The main-table 0.0.0.0/1 + 128.0.0.0/1 dev
+    # tun0 pair stays in place — "split off" semantic is full-tunnel (all
+    # client traffic rides the VPN), and those routes are exactly what
+    # delivers that when no fwmark rule is diverting anything back to WAN.
+    ip rule del fwmark $MARK_DIRECT table $TABLE_ID 2>/dev/null
+    ip route flush table $TABLE_ID 2>/dev/null
+
+    # Atomic chain/set removal from fw4 without fw4 reload (same rationale as
+    # enable_split: no LAN-drop window).
+    rm -f "$NFT_RULES"
+    {
+        for c in freewrt_prerouting freewrt_output freewrt_postrouting; do
+            nft list chain inet fw4 $c >/dev/null 2>&1 && \
+                echo "delete chain inet fw4 $c"
+        done
+        for s in freewrt_domestic freewrt_video; do
+            nft list set inet fw4 $s >/dev/null 2>&1 && \
+                echo "delete set inet fw4 $s"
+        done
+    } | nft -f - 2>/dev/null
+
+    # Keep firewall-include.sh for VPN NAT/forward rules so VPN still works
+    mkdir -p /etc/freewrt
+    cat > /etc/freewrt/firewall-include.sh << 'FWEOF'
+#!/bin/sh
+# Insert VPN forwarding, NAT and MSS clamp rules into fw4 chains
+nft insert rule inet fw4 forward iifname "tun0" oifname "br-lan" ct state established,related accept 2>/dev/null
+nft insert rule inet fw4 forward iifname "br-lan" oifname "tun0" accept 2>/dev/null
+nft insert rule inet fw4 forward oifname "tun0" tcp flags syn tcp option maxseg size set 1260 2>/dev/null
+nft insert rule inet fw4 forward iifname "tun0" tcp flags syn tcp option maxseg size set 1260 2>/dev/null
+nft insert rule inet fw4 srcnat oifname "tun0" masquerade 2>/dev/null
+# When the exit form is mesh (egress via et-mesh), restore the allow /
+# NAT rules after an fw4 reload
+[ -x /usr/sbin/freewrt-egress ] && /usr/sbin/freewrt-egress apply-fw 2>/dev/null
+FWEOF
+    chmod +x /etc/freewrt/firewall-include.sh
+
+    # Ensure fw4 include is registered (for persistence across boots/user
+    # firewall edits). Only touch uci — no fw4 reload.
+    uci set firewall.freewrt_include=include 2>/dev/null
+    uci set firewall.freewrt_include.type='script' 2>/dev/null
+    uci set firewall.freewrt_include.path='/etc/freewrt/firewall-include.sh' 2>/dev/null
+    uci set firewall.freewrt_include.fw4_compatible='1' 2>/dev/null
+    uci commit firewall 2>/dev/null
+
+    logger -t freewrt-routing "Split tunnel disabled"
+}
+
+case "$1" in
+    enable|disable|reload)
+        acquire_lock || exit 1
+        trap release_lock EXIT
+        case "$1" in
+            enable)
+                enable_split "$2" "$3"
+                ;;
+            disable)
+                disable_split
+                ;;
+            reload)
+                split=$(uci get freewrt.vpn.split_tunnel 2>/dev/null || echo "1")
+                if [ "$split" = "1" ]; then
+                    mode=$(uci get freewrt.vpn.split_mode 2>/dev/null || echo "forward")
+                    enable_split "" "$mode"
+                else
+                    disable_split
+                fi
+                ;;
+        esac
+        ;;
+    status)
+        if nft list set inet fw4 freewrt_domestic >/dev/null 2>&1; then
+            mode=$(uci get freewrt.vpn.split_mode 2>/dev/null || echo "forward")
+            if [ "$mode" = "reverse" ]; then
+                country=$(get_server_country)
+                [ -z "$country" ] && country=$(get_current_country)
+            else
+                country=$(get_current_country)
+            fi
+            domestic_file="$CONF_DIR/${country}.txt"
+            ip_count=$(grep -cv "^#\|^$" "$domestic_file" 2>/dev/null || echo 0)
+            echo "Split tunnel: enabled"
+            echo "Mode: $mode"
+            echo "Country: $country"
+            echo "Domestic IPs: $ip_count"
+        else
+            echo "Split tunnel: disabled"
+        fi
+        ;;
+    *)
+        echo "Usage: $0 {enable|disable|reload|status}"
+        exit 1
+        ;;
+esac

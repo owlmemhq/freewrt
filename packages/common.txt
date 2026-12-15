@@ -1,0 +1,57 @@
+# Package list shared by every device. There is no per-device .config: the
+# Image Builder defaults plus this list are the whole configuration.
+# Device-specific drivers (Ethernet, Wi-Fi, USB, ...) come from the profile's
+# DEVICE_PACKAGES and are not listed here.
+# One package per line; a leading "-" removes a package from the default set;
+# "#" starts a comment.
+
+# Tunnel and split routing
+openvpn-mbedtls
+kmod-tun
+ipset
+nftables
+kmod-nf-nat
+dnsmasq-full
+ca-bundle
+libmbedtls
+libustream-mbedtls
+
+# Mesh (EasyTier): marking its own traffic by cgroup needs kmod-nft-socket;
+# the freewrt-rmesh ucode scripts need these three modules
+kmod-nft-socket
+ucode-mod-fs
+ucode-mod-uclient
+ucode-mod-uloop
+
+# Package manager: must be in the firmware so tools can be installed while
+# diagnosing a router. It used to arrive only via the Image Builder default
+# set; if that set changes it would silently vanish, so it is listed here.
+# Since 25.12 the manager is apk; the UI is luci-app-package-manager.
+apk-mbedtls
+
+# Web UI
+luci
+luci-base
+luci-compat
+luci-theme-bootstrap
+luci-app-firewall
+luci-app-package-manager
+luci-app-ddns
+luci-app-upnp
+ddns-scripts
+ddns-scripts-services
+miniupnpd
+lua-cjson
+
+# Performance and stability
+kmod-tcp-bbr
+zram-swap
+kmod-zram
+
+# Diagnostics, baked in rather than installed on demand (installing on demand
+# tends to be needed exactly when the network is down)
+tcpdump-mini
+kmod-veth
+
+# Removed: freewrt manages IPv6 itself, so the ipv6only odhcpd variant goes
+-odhcpd-ipv6only

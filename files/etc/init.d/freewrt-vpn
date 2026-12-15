@@ -1,0 +1,1269 @@
+#!/bin/sh /etc/rc.common
+
+START=90
+STOP=10
+USE_PROCD=1
+
+NAME=freewrt-vpn
+
+# MOCK mode: functions can be sourced for tests without side effects.
+FREEWRT_VPN_MOCK="${FREEWRT_VPN_MOCK:-0}"
+
+# The in-tunnel DNS landing point: the exit node's own dnsmasq, i.e. the OpenVPN tunnel peer on :53.
+# Derived from tun0's address by set_tunnel_dns_target. (OpenVPN is the only main tunnel; the old
+# local hysteria landing point 127.0.0.1:5354 went away with it.)
+TUNNEL_DNS_PORT=53
+TUNNEL_DNS_HOST=""
+# Extra command for the watchdog: once tunnel DNS is ready, switch dnsmasq's upstream from the WAN fallback back to the tunnel (configure_dns is idempotent).
+EXTRA_COMMANDS="dnsfix ensure"
+EXTRA_HELP="	dnsfix  Re-evaluate dnsmasq upstream (tunnel DNS vs WAN)
+	ensure  Bring the tunnel up: restart, unless a restart is already running"
+
+# The region code currently in effect (cn / jp / uk …): the region file freewrt-exitsel writes when auto-selection
+# changes region, else the user/provider-chosen freewrt.vpn.region from UCI.
+# The core recognises region codes only; it no longer cuts the first label off a server hostname — server lists belong to the provider's provider_ovpn.
+effective_region() {
+    if [ "$FREEWRT_VPN_MOCK" = "1" ]; then
+        if [ -n "${FREEWRT_VPN_MOCK_REGION:-}" ]; then
+            echo "$FREEWRT_VPN_MOCK_REGION"
+        elif [ -n "${FREEWRT_VPN_UCI_SERVER:-}" ]; then
+            # Older tests may still express the region as a server hostname; under mock, take the first label for compatibility.
+            echo "$FREEWRT_VPN_UCI_SERVER" | cut -d. -f1
+        fi
+        return
+    fi
+    if [ -s /var/run/freewrt-rmesh/region ]; then
+        cat /var/run/freewrt-rmesh/region
+    else
+        uci -q get freewrt.vpn.region
+    fi
+}
+
+provider_name() {
+    local name
+    name=$(uci -q get freewrt.main.provider 2>/dev/null)
+    [ -n "$name" ] || name=manual
+    echo "$name"
+}
+
+provider_ready() {
+    "${FREEWRT_PROVIDER_BIN:-/usr/sbin/freewrt-provider}" provider_ready
+}
+
+# Clean up components and config the hysteria era left on the overlay (about 7 MB on installed machines).
+# The .no_hysteria marker stays: machines still on an old freewrt-components see it and do not fetch hysteria back.
+cleanup_hysteria_leftovers() {
+    [ -e /overlay/freewrt/components/hysteria ] || [ -e /etc/freewrt/hysteria-client.yaml ] || \
+        [ -e /etc/freewrt/hev-tun.yaml ] || return 0
+    : > /etc/freewrt/.no_hysteria
+    rm -f /overlay/freewrt/components/hysteria \
+          /overlay/freewrt/components/hysteria.version \
+          /overlay/freewrt/components/hysteria.sha256 \
+          /etc/freewrt/hysteria-client.yaml \
+          /etc/freewrt/hev-tun.yaml 2>/dev/null
+    logger -t "$NAME" "已清掉 hysteria 遗留组件与配置（overlay 余量 $(df -h /overlay | tail -1 | awk '{print $4}')）"
+}
+
+# Make sure an openvpn binary exists locally; if not, **install it on the spot, once**.
+#
+# Why install it ourselves: the component channel ships only the usr/sbin and init.d globs, never packages,
+# and installed firmware has no openvpn. Self-installing once rolls it out without reflashing;
+# freshly built firmware already carries openvpn-mbedtls, and this returns immediately.
+#
+# OpenVPN is the only main tunnel, with no fallback: if installation fails the tunnel cannot start; log and retry next boot.
+#   1. At most one attempt per boot (marker in /tmp, cleared by reboot).
+#   2. Install the mbedtls build — the image uses mbedtls; the openssl build drags in 1.4 MB of libopenssl.
+#   3. Verify with command -v afterwards; installed-but-unusable also counts as failure.
+ensure_openvpn_binary() {
+    command -v openvpn >/dev/null 2>&1 && return 0
+    [ -f /tmp/.freewrt_ovpn_install_tried ] && return 1
+    : > /tmp/.freewrt_ovpn_install_tried
+
+    # Too little overlay space: do not install. A full overlay cannot even write config, and the router itself breaks.
+    local free_kb
+    free_kb=$(df -k /overlay 2>/dev/null | tail -1 | awk '{print $4}')
+    if [ -n "$free_kb" ] && [ "$free_kb" -lt 2048 ]; then
+        logger -t "$NAME" "overlay 只剩 ${free_kb}KB，装不下 openvpn，隧道起不来"
+        return 1
+    fi
+    logger -t "$NAME" "本机没有 openvpn，尝试安装 openvpn-mbedtls"
+    if command -v apk >/dev/null 2>&1; then
+        apk add openvpn-mbedtls >/dev/null 2>&1
+    elif command -v opkg >/dev/null 2>&1; then
+        opkg update >/dev/null 2>&1
+        opkg install openvpn-mbedtls >/dev/null 2>&1
+    fi
+    if command -v openvpn >/dev/null 2>&1; then
+        logger -t "$NAME" "openvpn 安装成功，本次起隧道改用 OpenVPN"
+        return 0
+    fi
+    logger -t "$NAME" "openvpn 安装失败 — 隧道起不来，下次开机重试"
+    return 1
+}
+
+# Every server in the generated config (in order, deduplicated). Bypass routes and DNS detours key off this,
+# never a recomputed list — the provider's config is the single source of truth. IPv6 literals do not count:
+# bypass routes are IPv4 /32s, and IPv6 never enters the tunnel (route-nopull plus ignored route-ipv6/ifconfig-ipv6),
+# so IPv6 packets to the server only ever take the WAN's IPv6 default route anyway.
+ovpn_conf_remotes() {
+    awk '$1 == "remote" && $2 !~ /:/ && !s[$2]++ { print $2 }' "${FREEWRT_CONFIG_DIR:-/etc/freewrt}/freewrt.ovpn" 2>/dev/null
+}
+
+# OpenVPN server IPs must take the WAN, never tun0: once tun0 is up, its 0.0.0.0/1 dev tun0 would swallow
+# OpenVPN's own packets to the server and it could never reconnect. Install for every server in the config;
+# missing one creates the loop "tunnel connects to the backup node, packets to it route into the tunnel". replace keeps restarts re-entrant.
+ovpn_bypass_routes() {  # $1=wan_gw $2=wan_dev $3...=servers
+    local gw="$1" dev="$2" ips ip n=0 h; shift 2
+    ips=$(for h in "$@"; do
+        case "$h" in
+            *[!0-9.]*|'') nslookup "$h" 2>/dev/null ;;
+            *) echo "Address: $h" ;;
+        esac
+    done | awk '/^Address.*:/ && $NF ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ { print $NF }' | sort -u)
+    for ip in $ips; do
+        ip route replace "$ip/32" via "$gw" dev "$dev" 2>/dev/null
+        n=$((n + 1))
+    done
+    logger -t "$NAME" "OpenVPN 服务器旁路路由：$# 台、$n 个 IP 经 $gw dev $dev"
+}
+
+# Write the OpenVPN client config: obtained only through the provider's provider_ovpn (interface: docs/provider.md).
+# The core strips provider directives that would reshape the tunnel or execute scripts, then adds its own:
+# dev tun0, route-noexec, route-nopull, script-security 2, the route-up hook,
+# and three pull-filters keeping IPv6 out of the tunnel. ping/mtu/ciphers/timeouts stay with the provider.
+# Write a temp file, then mv: if provider_ovpn fails, the old config is untouched.
+render_ovpn_conf() {
+    local cfgdir="${FREEWRT_CONFIG_DIR:-/etc/freewrt}"
+    local out="$cfgdir/freewrt.ovpn"
+    local tmp="$cfgdir/.freewrt.ovpn.provider.$$"
+    local stripped="$cfgdir/.freewrt.ovpn.stripped.$$"
+    local core="$cfgdir/.freewrt.ovpn.core.$$"
+    mkdir -p "$cfgdir" || return 1
+    rm -f "$tmp" "$stripped" "$core"
+    "${FREEWRT_PROVIDER_BIN:-/usr/sbin/freewrt-provider}" provider_ovpn "$tmp" || {
+        rm -f "$tmp" "$stripped" "$core"; return 1; }
+    [ -s "$tmp" ] || { rm -f "$tmp" "$stripped" "$core"; return 1; }
+    awk '$1 == "dev" || $1 == "route-noexec" || $1 == "route-up" || $1 == "script-security" || $1 == "up" || $1 == "down" || $1 == "redirect-gateway" { next } { print }'         "$tmp" > "$stripped" || { rm -f "$tmp" "$stripped" "$core"; return 1; }
+    {
+        echo "# Generated by freewrt-vpn from provider $(provider_name) — do not edit by hand."
+        cat "$stripped"
+        cat <<'EOF'
+dev tun0
+route-noexec
+route-nopull
+script-security 2
+route-up /usr/sbin/freewrt-ovpn-route-up
+pull-filter ignore "ifconfig-ipv6"
+pull-filter ignore "route-ipv6"
+pull-filter ignore "tun-ipv6"
+EOF
+    } > "$core" || { rm -f "$tmp" "$stripped" "$core"; return 1; }
+    awk '$1 == "remote" { found=1 } END { exit(found ? 0 : 1) }' "$core" || {
+        logger -t "$NAME" "服务商 $(provider_name) 给的配置里没有 remote — 隧道起不来"
+        rm -f "$tmp" "$stripped" "$core"; return 1; }
+    chmod 600 "$core" 2>/dev/null
+    mv -f "$core" "$out" || { rm -f "$tmp" "$stripped" "$core"; return 1; }
+    rm -f "$tmp" "$stripped"
+    logger -t "$NAME" "OpenVPN 配置已生成（服务商 $(provider_name)）：$(ovpn_conf_remotes | tr '\n' ' ')"
+}
+
+# The in-tunnel DNS landing point, **derived here**, not dependent on variables start_service set.
+#
+# Self-derivation is required: the dnsfix command (called separately by the watchdog) never passes through
+# start_service and cannot see those two variables.
+# ── gfwlist split routing ──────────────────────────────────────────
+# The design: default upstream = domestic resolver; blocked domains go `server=/<domain>/127.0.2.1#53` to an
+# unpolluted resolver. On the router that resolver is the **in-tunnel DNS**, and the default upstream is the
+# WAN DNS — domestic domains resolve to domestic IPs, blocked domains take the tunnel.
+#
+# Why it is necessary: with everything on tunnel DNS and a foreign exit, GeoDNS for domestic sites returns
+# their **overseas CDN edges**. Split routing is by IP (the freewrt_domestic CIDR table), and overseas edges
+# are not in the table, so domestic traffic detoured abroad too.
+# (measured with a large domestic site resolving to an overseas edge)
+#
+# ⚠️ This holds only for the **outbound** direction (domestic router to jp/us/…). A foreign router reaching back
+#    (connecting to cn.*) wants to look wholly domestic; every domain should get domestic answers. Leave that unchanged.
+GFWLIST_SRC=/etc/freewrt/gfwlist.txt
+GFWLIST_DIR=/etc/freewrt/dnsmasq.d
+GFWLIST_CONF="$GFWLIST_DIR/gfwlist.conf"
+# Render temp file (flash). Two hard constraints (from a field incident):
+#   1. Same filesystem as GFWLIST_CONF (the flash overlay), so rename is atomic. The old version moved from
+#      /tmp (tmpfs) to flash — a cross-filesystem copy in disguise — and a reboot/power cut could leave a
+#      truncated file (measured: 647168 bytes, last line `server=/zhuich` with no newline).
+#   2. Not inside GFWLIST_DIR — that is dnsmasq's conf-dir, and a truncated temp file there would be read as config.
+#      /etc/freewrt is its parent: same filesystem, outside the conf-dir.
+# Written only at the atomic-replace step, when the content truly changed (see render_gfwlist).
+GFWLIST_TMP=/etc/freewrt/.gfwlist.conf.new
+# Rendering finishes in RAM first (/tmp is tmpfs): validation and comparison with the current file happen there;
+# unchanged content is discarded without touching flash. The list is about 650 KB; writing flash before
+# comparing on every restart/dnsfix wears it out.
+GFWLIST_TMP_RAM=/tmp/.gfwlist.conf.new
+# Rendering and repair share one lock (fd 6; 7 is the start lock, 8 the restart lock). dnsfix does not take
+# the start lock, so its render can run concurrently with start_service's, both sharing the two temp files
+# above: A validates, B truncates and rewrites the same /tmp file and its awk is killed mid-way, A copies the
+# truncated file, cmp still passes (B already stopped writing), the rename lands, and dnsmasq cannot start.
+# (found in review)
+GFWLIST_LOCK="${FREEWRT_GFWLIST_LOCK:-/var/lock/freewrt-gfwlist.lock}"
+GFWLIST_LOCK_WAIT="${FREEWRT_GFWLIST_LOCK_WAIT:-10}"
+
+# Blocked-domain resolution gets two more fallback targets: a domestic gateway's own dnsmasq, reached directly
+# over et-mesh, not via public ports (those stay for installed routers not yet on this firmware). The tunnel-DNS
+# line exists only while OpenVPN truly works (tun_dns_ok=1); these two do not depend on OpenVPN — mesh
+# membership is resident, regardless of auto line selection or OpenVPN state. dnsmasq queries multiple server=
+# lines for one domain concurrently and takes the first answer, so adding these never slows the tunnel-DNS
+# case; they only step in when tunnel DNS cannot answer (OpenVPN down or reconnecting), instead of silently leaking to plaintext WAN DNS.
+MESH_DNS_TARGETS="10.99.0.53#53 10.99.0.1#53"
+
+# Missing list: fetch it once in the background. The component channel ships freewrt-* scripts, **never data
+# files**, so installed machines receiving new scripts have no gfwlist.txt locally. Same one-shot self-fetch
+# pattern as ensure_openvpn_binary. Background because this sits on start_service's path and an optional
+# optimisation must not block tunnel start-up; after fetching, the script calls dnsfix itself to apply it.
+ensure_gfwlist_src() {
+    [ -s "$GFWLIST_SRC" ] && return 0
+    [ -x /usr/sbin/freewrt-gfwlist-refresh ] || return 1
+    [ -f /tmp/.gfwlist-fetching ] && return 1
+    : > /tmp/.gfwlist-fetching
+    ( /usr/sbin/freewrt-gfwlist-refresh >/dev/null 2>&1; rm -f /tmp/.gfwlist-fetching ) &
+    logger -t "$NAME" "gfwlist 清单缺失，后台自取一次"
+    return 1
+}
+
+gfwlist_applicable() {
+    ensure_gfwlist_src || return 1
+    case "$(effective_region)" in
+        cn) return 1 ;;   # inbound direction: no split routing
+        *)    return 0 ;;
+    esac
+}
+
+# Validate the gfwlist.conf format. An empty file is valid ("withdraw the gfwlist" writes empty; see below);
+# non-empty must end with a newline, and every line must be server=/domain/target or nftset=/domain/set.
+# Returns 0 = valid, 1 = invalid. grep/tail only, busybox ash compatible, no new dependencies.
+#
+# Field lesson: a truncated file left by a killed awk (suspected OOM; last line a fragment like
+# `server=/zhuich`) stops dnsmasq from starting at all — LAN DNS fully dark — and the file is on flash,
+# so rebooting does not save it. Validate after rendering, before the mv.
+gfwlist_conf_valid() {
+    local f="$1"
+    [ -f "$f" ] || return 1
+    [ -s "$f" ] || return 0
+    # Non-empty must end with a newline: command substitution strips trailing newlines, so a trailing newline yields empty.
+    [ -n "$(tail -c 1 "$f" 2>/dev/null)" ] && return 1
+    # Any malformed line invalidates the file.
+    grep -q -v -E '^(server|nftset)=/[a-z0-9.-]+/.+$' "$f" 2>/dev/null && return 1
+    return 0
+}
+
+# Render the gfwlist fragment. $1 = tunnel DNS (like 172.31.1.1#53); empty writes an empty file.
+# Returns 0 when content changed (the caller decides on a dnsmasq restart), 1 when unchanged.
+#
+# ⚠️ **The file must always exist**, even empty. The conf-file line in /etc/dnsmasq.conf points at it;
+#    with the file absent dnsmasq fails to start — the whole LAN loses DNS at once.
+#    So "withdraw the gfwlist" is implemented as **writing empty**, never deleting.
+#
+# GFWLIST_LOCK is held throughout (fd 6 opened in a subshell, released on exit, covering every return path;
+# the lock is never handed to long-lived children — only short awk/cp/sync/mv commands run here).
+# On lock timeout, touch no file and return 1; the next dnsfix round retries.
+render_gfwlist() {
+    (
+        if ! flock_wait 6 "$GFWLIST_LOCK_WAIT"; then
+            logger -t "$NAME" "render_gfwlist: 等 gfwlist 锁超时（${GFWLIST_LOCK_WAIT}s），本次不渲染、不动任何文件"
+            exit 1
+        fi
+        _render_gfwlist_locked "$@"
+    ) 6>"$GFWLIST_LOCK"
+}
+
+_render_gfwlist_locked() {
+    local target="$1" tmp="$GFWLIST_TMP_RAM" awk_rc
+    # Clear truncated temp files a killed previous render left (one in RAM, one on flash; the flash one sits
+    # outside the conf-dir so dnsmasq cannot read it — harmless, but it wastes flash and muddies old vs new).
+    rm -f "$tmp" "$GFWLIST_TMP"
+    # Direction-independent: the cn direction should never reach here (gfwlist_applicable is false inbound, so
+    # callers pass no real domain list); once here with a real blocked-domain list present, the mesh landing
+    # points belong in the output regardless of whether tunnel DNS has a target this round.
+    # Blocked-list mode (freewrt.vpn.gfw_only, default 1): each blocked domain also gets an nftset= line, and dnsmasq
+    # fills @freewrt_gfw with the results, so split rules send only those addresses via the tunnel (see freewrt-vpn-routing's forward notes).
+    # ⚠️ Write that line only while the set **exists in the live rules right now**: nftset= pointing at a missing set stops
+    #    dnsmasq from starting — LAN DNS fully dark (hit before with the video list). The split rules declare the set; until they are installed, skip it this round and let the next dnsfix add it.
+    local nfs=""
+    if [ "$(uci -q get freewrt.vpn.gfw_only || echo 1)" = "1" ] && nft list set inet fw4 freewrt_gfw >/dev/null 2>&1 \
+       && nft list chain inet fw4 freewrt_prerouting 2>/dev/null | grep -q "@freewrt_gfw "; then
+        nfs="4#inet#fw4#freewrt_gfw"
+    fi
+    if [ -n "$target" ] && gfwlist_applicable; then
+        local t mtargets=""
+        for t in $MESH_DNS_TARGETS; do mtargets="$mtargets $t"; done
+        awk -v t="$target" -v mt="$mtargets" -v nfs="$nfs" '
+            BEGIN { n = split(mt, m, " ") }
+            /^[a-z0-9][a-z0-9.-]*$/ {
+                print "server=/" $0 "/" t
+                for (i = 1; i <= n; i++) if (m[i] != "") print "server=/" $0 "/" m[i]
+                if (nfs != "") print "nftset=/" $0 "/" nfs
+            }' "$GFWLIST_SRC" > "$tmp" 2>/dev/null
+        awk_rc=$?
+        # A truncated file from a killed awk (suspected OOM) must never replace the good one.
+        # Non-zero exit -> discard tmp, log, return 1, old file preserved.
+        if [ "$awk_rc" -ne 0 ]; then
+            rm -f "$tmp"
+            logger -t "$NAME" "render_gfwlist: awk 失败（退出码 $awk_rc），丢弃半截文件，保留旧 gfwlist.conf"
+            return 1
+        fi
+    elif gfwlist_applicable; then
+        # Outbound direction but tunnel DNS has no target yet (OpenVPN down/reconnecting, including the new mesh-main mode):
+        # use the mesh landing points only; never degrade to plaintext WAN DNS.
+        local t mtargets=""
+        for t in $MESH_DNS_TARGETS; do mtargets="$mtargets $t"; done
+        awk -v mt="$mtargets" -v nfs="$nfs" '
+            BEGIN { n = split(mt, m, " ") }
+            /^[a-z0-9][a-z0-9.-]*$/ {
+                for (i = 1; i <= n; i++) if (m[i] != "") print "server=/" $0 "/" m[i]
+                if (nfs != "") print "nftset=/" $0 "/" nfs
+            }' "$GFWLIST_SRC" > "$tmp" 2>/dev/null
+        awk_rc=$?
+        if [ "$awk_rc" -ne 0 ]; then
+            rm -f "$tmp"
+            logger -t "$NAME" "render_gfwlist: awk 失败（退出码 $awk_rc），丢弃半截文件，保留旧 gfwlist.conf"
+            return 1
+        fi
+    else
+        : > "$tmp"
+    fi
+    # Validate the new file before the mv: awk can emit truncated content even with exit code 0 (killed exactly
+    # at a line end, or bad input lines). Invalid: discard and keep the old file, same as above.
+    if ! gfwlist_conf_valid "$tmp"; then
+        rm -f "$tmp"
+        logger -t "$NAME" "render_gfwlist: 新文件校验失败（疑似截断），丢弃，保留旧 gfwlist.conf"
+        return 1
+    fi
+    if cmp -s "$tmp" "$GFWLIST_CONF" 2>/dev/null; then
+        rm -f "$tmp"; return 1
+    fi
+    # Write flash only on real change: copy to a same-filesystem temp file, verify it matches the RAM copy,
+    # validate the flash copy's format again, sync, rename — only then is the replacement atomic
+    # (see the GFWLIST_TMP comment). Copy failure, mismatch or invalid format (flash full etc.):
+    # discard both temp files and keep the old file.
+    if ! cp "$tmp" "$GFWLIST_TMP" 2>/dev/null || ! cmp -s "$tmp" "$GFWLIST_TMP" \
+       || ! gfwlist_conf_valid "$GFWLIST_TMP"; then
+        rm -f "$tmp" "$GFWLIST_TMP"
+        logger -t "$NAME" "render_gfwlist: 拷贝到闪存失败、不一致或校验不过（闪存满？），保留旧 gfwlist.conf"
+        return 1
+    fi
+    sync
+    if ! mv -f "$GFWLIST_TMP" "$GFWLIST_CONF"; then
+        rm -f "$tmp" "$GFWLIST_TMP"
+        logger -t "$NAME" "render_gfwlist: rename 到 gfwlist.conf 失败，保留旧文件"
+        return 1
+    fi
+    rm -f "$tmp"
+    return 0
+}
+
+# Make dnsmasq read this fragment.
+#
+# ⚠️ **Never add conf-file to /etc/dnsmasq.conf, and never drop files into /etc/dnsmasq.d directly.**
+#    OpenWrt's dnsmasq runs in a procd jail; only allowlisted paths are mounted into its namespace
+#    (see procd_add_jail_mount in /etc/init.d/dnsmasq). However correct the permissions and however real
+#    the path, anything outside the jail is unreadable to it, and the error is
+#      dnsmasq: cannot read /etc/freewrt/gfwlist.conf: No such file or directory
+#    followed by **startup failure** — measured on real hardware, this blacked out a whole machine's DNS.
+#
+#    The right way is UCI's confdir option: the init script uses it as conf-dir and **also** mounts it into
+#    the jail (`procd_add_jail_mount ... $dnsmasqconfdir`). The default is
+#    /tmp/dnsmasq.<section>.d (tmpfs, section id in the name, empty after reboot); point it at our own
+#    persistent directory instead. The default directory was measured empty, with no other consumers.
+ensure_gfwlist_include() {
+    # Remove the lethal leftover of a short-lived earlier version: it added
+    # `conf-file=/etc/freewrt/gfwlist.conf` to /etc/dnsmasq.conf, a path the jail cannot read, so dnsmasq
+    # failed to start = whole-LAN DNS blackout. Only one machine ever pulled that version and was fixed by
+    # hand, but the failure mode is vicious enough to keep an unconditional cleanup.
+    if grep -q 'conf-file=/etc/freewrt/gfwlist.conf' /etc/dnsmasq.conf 2>/dev/null; then
+        sed -i '\|conf-file=/etc/freewrt/gfwlist.conf|d' /etc/dnsmasq.conf
+        logger -t "$NAME" "清掉 /etc/dnsmasq.conf 里会让 dnsmasq 起不来的旧 conf-file 行"
+    fi
+    mkdir -p "$GFWLIST_DIR"
+    [ -f "$GFWLIST_CONF" ] || : > "$GFWLIST_CONF"
+    # Installed machines may already carry a truncated gfwlist.conf (a killed awk's output mv-replaced the
+    # good file). dnsmasq reading it cannot start — LAN DNS blackout. Since the file must exist (see the
+    # render_gfwlist comment), empty the bad one rather than leave it; render_gfwlist then renders a good one.
+    # render_gfwlist then renders a good one.
+    if ! gfwlist_conf_valid "$GFWLIST_CONF"; then
+        : > "$GFWLIST_CONF"
+        logger -t "$NAME" "gfwlist.conf 校验失败（疑似截断），已清空以免 dnsmasq 无法启动"
+    fi
+    [ "$(uci -q get dhcp.@dnsmasq[0].confdir)" = "$GFWLIST_DIR" ] && return 1
+    uci set dhcp.@dnsmasq[0].confdir="$GFWLIST_DIR"
+    uci commit dhcp
+    logger -t "$NAME" "dnsmasq confdir → $GFWLIST_DIR（jail 会挂载它）"
+    return 0
+}
+
+# Validate gfwlist.conf at the very start of start-up; empty a bad one at once and restart dnsmasq.
+#
+# Field incident: a truncated gfwlist.conf (647168 bytes, last line `server=/zhuich` with no newline,
+# suspected cross-filesystem mv copy interrupted by a reboot) sat on flash and dnsmasq could not start
+# on it. The fix lived in ensure_gfwlist_include, reachable only from configure_dns — after
+# start_service's DNS wait. The bad file was itself the reason DNS was down, so start_service waited
+# out its 60 s at "DNS not ready" and exited; the fix never ran, and LAN DNS stayed dark about 7 hours
+# until repaired by hand.
+#
+# So validation must come first in start_service, before every step needing local DNS (and before
+# unbrick_dns: its dnsmasq restart also fails while the bad file is in place). A valid file (empty
+# included) means do nothing — normal boots do not restart dnsmasq for nothing. Empty, never delete:
+# the file must always exist (see render_gfwlist). configure_dns's render_gfwlist then renders a good one.
+# (kept with the block above)
+#
+# Shares GFWLIST_LOCK with rendering (it deletes temp files and may empty the conf). Without the lock,
+# leave temp files alone (someone may be rendering), but still repair a bad file — a dead dnsmasq is
+# the worse outcome. Close fd 6 when restarting dnsmasq so the daemon does not inherit the lock.
+repair_gfwlist_early() {
+    [ "$FREEWRT_VPN_MOCK" = "1" ] && return 0
+    (
+        if flock_wait 6 "$GFWLIST_LOCK_WAIT"; then
+            # Clear truncated temp files a killed previous render left (the flash one is outside the conf-dir; harmless).
+            rm -f "$GFWLIST_TMP" "$GFWLIST_TMP_RAM"
+        else
+            logger -t "$NAME" "repair_gfwlist_early: 没拿到 gfwlist 锁，临时文件不动（可能正在渲染）"
+        fi
+        mkdir -p "$GFWLIST_DIR"
+        gfwlist_conf_valid "$GFWLIST_CONF" && exit 0
+        : > "$GFWLIST_CONF"
+        logger -t "$NAME" "gfwlist.conf 校验失败（疑似截断或缺失），已清空并重启 dnsmasq 以免 LAN DNS 全黑"
+        "${FREEWRT_DNSMASQ_INIT:-/etc/init.d/dnsmasq}" restart 6>&- >/dev/null 2>&1
+    ) 6>"$GFWLIST_LOCK"
+    return 0
+}
+
+set_tunnel_dns_target() {
+    local tun_ip
+    # MOCK: tun0's address comes from FREEWRT_VPN_MOCK_TUN_IP (default 172.31.0.6); no real pgrep/ip calls.
+    if [ "$FREEWRT_VPN_MOCK" = "1" ]; then
+        tun_ip="${FREEWRT_VPN_MOCK_TUN_IP:-172.31.0.6}"
+    elif pgrep openvpn >/dev/null 2>&1; then
+        tun_ip=$(ip -4 addr show tun0 2>/dev/null | sed -n 's/.*inet \([0-9.]*\).*/\1/p' | head -1)
+    fi
+    if [ -n "$tun_ip" ]; then
+        # The server config is server 172.31.0.0/24; it takes .1.
+        TUNNEL_DNS_HOST=$(echo "$tun_ip" | sed 's/\.[0-9]*$/.1/')
+        TUNNEL_DNS_PORT=53
+        return 0
+    fi
+    # Tunnel not up: the in-tunnel DNS is unknowable right now. Clear it and fail; configure_dns falls back to WAN DNS.
+    # **Never** fall back to a hard-coded local port — falling back to 127.0.0.1:5354 (the old hysteria landing
+    # point, where nothing listens on an OpenVPN line) once caused a watchdog restart storm.
+    TUNNEL_DNS_HOST=""
+    TUNNEL_DNS_PORT=""
+    return 1
+}
+
+# OpenVPN server hostnames always resolve via WAN-side DNS: with the tunnel down, OpenVPN must re-resolve the
+# server address to reconnect, and resolving only via tunnel DNS is a deadlock — a backup router looped on
+# "Could not determine IPv4/IPv6 protocol" after an OpenVPN restart and never reconnected. The server list is
+# the generated config's remote lines (bypass whatever the provider gave); literal IPs need no resolution and get no entry. $1 = WAN-side DNS.
+dns_bypass_servers() {
+    local wan_dns="$1" host out=""
+    for host in $(ovpn_conf_remotes); do
+        case "$host" in
+            *[!0-9.]*|'') out="$out /$host/$wan_dns" ;;
+        esac
+    done
+    echo "${out# }"
+}
+
+configure_dns() {
+    set_tunnel_dns_target
+    # Two states, no third:
+    #   tunnel up -> tunnel peer:53 (the exit node's own dnsmasq)
+    #   tunnel down -> WAN DNS (from ISP DHCP); teardown_dns on stop takes this path too
+    #
+    # The "fetch a CN DNS pool from the website backend" path was removed
+    # (freewrt-dns-target / freewrt-dns-refresh / dns-exclude.txt). Two DNS mechanisms interfered: that path
+    # deliberately bypassed the tunnel with /32 WAN routes, directly conflicting with in-tunnel DNS, and it
+    # depended on domestic nodes exposing plaintext DNS ports publicly — exactly the exposure to eliminate.
+    # The backend still sends dns.stunnel_host/port to installed firmware; this firmware ignores it.
+    local wan_dns upstream tun_dns_ok cur
+    if [ "$FREEWRT_VPN_MOCK" = "1" ]; then
+        wan_dns="${FREEWRT_VPN_WAN_DNS:-1.1.1.1}"
+    else
+        wan_dns=$(/usr/sbin/freewrt-wan-dns-ip 2>/dev/null | head -1)
+        [ -z "$wan_dns" ] && wan_dns="1.1.1.1"
+    fi
+
+    # Probe before switching: pointing dnsmasq at a tunnel that is not through blacks out the whole LAN's DNS at once.
+    tun_dns_ok=0
+    if [ "$FREEWRT_VPN_MOCK" = "1" ]; then
+        [ "$FREEWRT_VPN_TUN_DNS_OK" = "1" ] && tun_dns_ok=1
+    elif [ -z "$TUNNEL_DNS_HOST" ] || [ -z "$TUNNEL_DNS_PORT" ]; then
+        # set_tunnel_dns_target said "unknowable" (tunnel not up). Do not probe or switch; fall back to WAN DNS and let the watchdog retry next round.
+        # (kept with the line above)
+        tun_dns_ok=0
+    else
+        nslookup -timeout=3 -port="$TUNNEL_DNS_PORT" example.com "$TUNNEL_DNS_HOST" \
+            >/dev/null 2>&1 && tun_dns_ok=1
+    fi
+
+    local gfw_target="" gfw_changed=1
+    if [ "$tun_dns_ok" = "1" ]; then
+        if [ "$FREEWRT_VPN_MOCK" != "1" ] && gfwlist_applicable; then
+            # Outbound: default domestic, blocked domains via the tunnel.
+            upstream="$wan_dns"
+            gfw_target="$TUNNEL_DNS_HOST#$TUNNEL_DNS_PORT"
+        else
+            # Inbound (or no list): unchanged, everything via the tunnel.
+            upstream="$TUNNEL_DNS_HOST#$TUNNEL_DNS_PORT"
+        fi
+    elif [ "$FREEWRT_VPN_MOCK" != "1" ] && ! gfwlist_applicable \
+         && [ "$(cat /var/run/freewrt-rmesh/exit-mode 2>/dev/null)" = mesh ]; then
+        # Inbound + mesh mode (no tun0 available): upstream becomes the domestic resolver inside the mesh.
+        #
+        # Field-measured: in inbound mode, IP-location sites showed the home connection's country. The fault was
+        # not IP split routing — the rules were right (domestic ranges unmarked -> main table -> et-mesh; the rest
+        # marked -> table 100 -> home connection) — it was the **IPs fed to them**: in mesh-main mode OpenVPN is
+        # never built and tun_dns_ok is always 0, so this used to fall back to the home ISP's DNS, which resolved
+        # domestic domains to nearby overseas CDNs. Not in @freewrt_domestic, they counted as foreign and left via the home connection.
+        # (measured: a large domestic site resolved overseas locally, domestically via the mesh resolver)
+        #
+        # MESH_DNS_TARGETS exists precisely for "clean DNS without OpenVPN", but was used only on render_gfwlist's
+        # blocked-domain lines — and inbound mode has gfwlist_applicable false, so that whole path never ran and
+        # the two landing points were never used inbound. Wire them in as the general upstream here.
+        # Outbound mode does not enter this branch: there the default should be local DNS (domestic direct), and
+        # blocked domains reach the mesh landing points via gfwlist server= lines. Unchanged.
+        upstream="$MESH_DNS_TARGETS"
+        logger -t "$NAME" "configure_dns: 回国 + mesh 形态 → 上游用组网里的国内解析器（$MESH_DNS_TARGETS）"
+    else
+        upstream="$wan_dns"
+        [ "$FREEWRT_VPN_MOCK" != "1" ] && logger -t "$NAME" \
+            "configure_dns: 隧道 DNS 不可用 — 回落 WAN DNS，watchdog 会重试"
+    fi
+
+    if [ "$FREEWRT_VPN_MOCK" != "1" ] && [ -s "$GFWLIST_SRC" ]; then
+        ensure_gfwlist_include && gfw_changed=0
+        if [ -n "$gfw_target" ]; then
+            render_gfwlist "$gfw_target" && gfw_changed=0
+        else
+            render_gfwlist "" && gfw_changed=0
+        fi
+        if [ "$gfw_changed" = 0 ]; then
+            if [ -n "$gfw_target" ]; then
+                logger -t "$NAME" "gfwlist: $(grep -c ^server= "$GFWLIST_CONF") 条被墙域名 → $gfw_target，其余走 $wan_dns"
+            else
+                logger -t "$NAME" "gfwlist: 已清空，全部域名走 $wan_dns"
+            fi
+        fi
+    fi
+
+    if [ "$FREEWRT_VPN_MOCK" != "1" ]; then
+        # Idempotent: unchanged values leave dnsmasq alone. Repeated restarts interrupt resolution;
+        # this churn was fixed once already. In tunnel mode our own domains always use WAN DNS (see
+        # dns_bypass_servers); when the upstream already is WAN, no bypass entries are needed.
+        local servers="$upstream"
+        [ "$upstream" != "$wan_dns" ] && servers="$(dns_bypass_servers "$wan_dns") $upstream"
+        servers=$(printf '%s' "$servers" | sed 's/^ *//;s/  */ /g')
+        cur=$(uci -q get dhcp.@dnsmasq[0].server)
+        # A changed gfwlist also forces a restart: SIGHUP does not re-read conf-file.
+        # The restart also **clears dnsmasq's cache** — poisoned answers blocked domains got from WAN DNS while
+        # the tunnel was down would otherwise linger after recovery, presenting as "tunnel up but sites broken",
+        # the hardest failure shape to diagnose.
+        if [ "$cur" != "$servers" ] || [ "$gfw_changed" = 0 ] || \
+           [ "$(uci -q get dhcp.@dnsmasq[0].noresolv)" != "1" ]; then
+            uci -q delete dhcp.@dnsmasq[0].server
+            uci -q delete dhcp.@dnsmasq[0].allservers
+            local u
+            for u in $servers; do
+                uci add_list dhcp.@dnsmasq[0].server="$u"
+            done
+            uci set dhcp.@dnsmasq[0].noresolv='1'
+            uci commit dhcp
+            /etc/init.d/dnsmasq restart >/dev/null 2>&1
+            logger -t "$NAME" "configure_dns: dnsmasq upstream → $servers"
+        fi
+    fi
+    echo "$upstream"
+}
+
+teardown_dns() {
+    # VPN stopped: fall back to WAN DNS (ISP DHCP-assigned). The tunnel
+    # resolver is unreachable without the tunnel, so we MUST have an
+    # out-of-tunnel fallback or the router goes DNS-dark.
+    local wan_dns
+    if [ "$FREEWRT_VPN_MOCK" != "1" ]; then
+        wan_dns=$(/usr/sbin/freewrt-wan-dns-ip 2>/dev/null | head -1)
+        [ -z "$wan_dns" ] && wan_dns="1.1.1.1"
+        uci -q delete dhcp.@dnsmasq[0].server
+        uci add_list dhcp.@dnsmasq[0].server="$wan_dns"
+        uci set dhcp.@dnsmasq[0].noresolv='1'
+        uci commit dhcp
+        /etc/init.d/dnsmasq restart >/dev/null 2>&1
+    fi
+}
+
+get_config() {
+    config_load freewrt
+    config_get_bool split_tunnel vpn split_tunnel 1
+    config_get country vpn country "cn"
+    config_get region vpn region ""
+    config_get provider main provider "manual"
+}
+
+# freewrt-daemon is the router's only resident daemon, replacing freewrt-assist and four others (watchdog included).
+# A new init delivered by the component channel is not auto-enabled (the same trap as freewrt-assist once hit);
+# enable it here. Already running: leave it — it execs itself when its script is swapped, no md5 restart needed here.
+ensure_daemon() {
+    local d="${FREEWRT_DAEMON_INIT:-/etc/init.d/freewrt-daemon}"
+    [ -x "$d" ] || return 0
+    "$d" enabled >/dev/null 2>&1 || "$d" enable >/dev/null 2>&1
+    "$d" running >/dev/null 2>&1 || "$d" start >/dev/null 2>&1
+    return 0
+}
+
+start_service() {
+    # ⚠️ Validating gfwlist.conf must be start_service's **first act**, before unbrick_dns. A truncated
+    # gfwlist.conf stops dnsmasq from starting at all; every later step needing local DNS (unbrick's
+    # restart, the DNS wait, authentication) then fails with it, and a fix queued after the DNS wait never
+    # runs — one field machine lost LAN DNS for about 7 hours this way. A valid file: this does nothing.
+    # (kept with the block above)
+    repair_gfwlist_early
+
+    # ⚠️ Unlocking dnsmasq comes right after the gfwlist validation, before everything else.
+    #
+    # A field-measured deadlock: tunnel down but dnsmasq's upstream still pointing at in-tunnel DNS
+    # (172.31.1.1#53) -> OpenVPN server hostname unresolvable -> bypass routes cannot install -> direct
+    # return 1 -> **the unbrick_dns line below is never reached** -> the next reboot repeats the cycle.
+    # It used to sit later in the start flow, which made it decorative.
+    #
+    # Front placement is safe: unbrick_dns acts only on true self-lock (see dns_is_self_locked), and once
+    # the tunnel is through, configure_dns switches the upstream back. freewrt-components' package pull also
+    # resolves names, so it too must come after this.
+    unbrick_dns
+
+    # Residential-proxy SDK blocklist: written into the confdir dnsmasq actually reads; unchanged content does nothing.
+    # After unbrick_dns: a change restarts dnsmasq and must not race the self-lock check.
+    [ "$FREEWRT_VPN_MOCK" != "1" ] && [ -x /usr/sbin/freewrt-block-proxyware ] && /usr/sbin/freewrt-block-proxyware
+
+    # Zombie cleanup BEFORE flock acquisition. Witnessed 2026-04-28
+    # during a JP→CN server switch: rapid restart() calls from LuCI
+    # api_set_server + watchdog's stack-dead detection accumulated
+    # multiple `/etc/init.d/freewrt-vpn start` callers stuck in their
+    # rc.common pre-flock phase (config_load, get_config). Each was
+    # waiting to grab flock-7, but the holder finished slowly enough
+    # that 2-3 callers piled up before any could proceed — stack
+    # stayed dead for 3 minutes until manual intervention. Reap any
+    # `freewrt-vpn start` processes older than 60 s before our own
+    # acquisition: legitimate fast starts complete in <30 s, so a
+    # 60 s+ caller is by definition stuck.
+    local own_pid=$$
+    for pid in $(pgrep -f "freewrt-vpn start" 2>/dev/null); do
+        [ "$pid" = "$own_pid" ] && continue
+        # busybox `ps` has no etime; read /proc/<pid>/stat field 22
+        # (start_time in jiffies) and compare to /proc/uptime.
+        local start_jiffies uptime_seconds boot_jiffies process_age
+        start_jiffies=$(awk '{print $22}' "/proc/$pid/stat" 2>/dev/null)
+        uptime_seconds=$(awk '{print int($1)}' /proc/uptime 2>/dev/null)
+        # Hz is hardcoded 100 on OpenWrt MIPS — getconf CLK_TCK not present
+        boot_jiffies=$((uptime_seconds * 100))
+        if [ -n "$start_jiffies" ] && [ -n "$boot_jiffies" ]; then
+            process_age=$(( (boot_jiffies - start_jiffies) / 100 ))
+            if [ "$process_age" -gt 60 ]; then
+                logger -t "$NAME" "start_service: reaping stuck freewrt-vpn start pid=$pid age=${process_age}s"
+                kill -9 "$pid" 2>/dev/null
+            fi
+        fi
+    done
+
+    # Single-instance lock. Without this, watchdog's 30s tick +
+    # hotplug's WAN-ifup fire can run two `start` in parallel and both go
+    # into the render-config + spawn path, fighting over the rendered
+    # config, the tun0 device and the procd_open_instance registration.
+    # Non-blocking flock: late arrivals skip quietly instead of queueing.
+    exec 7>/var/lock/freewrt-start.lock
+    if ! flock -n 7; then
+        logger -t "$NAME" "start_service: another start in progress, skipping"
+        return 0
+    fi
+
+    # The resident daemon depends on neither login nor tunnel state, so it precedes the no-op and login gates (see ensure_daemon).
+    ensure_daemon
+
+    # Idempotent front-door. Any caller (procd, hotplug, LuCI API,
+    # watchdog) may invoke start — if the stack is healthy we no-op
+    # immediately instead of re-rendering config and respawning
+    # (root cause of the 2026-04-21 tun0 timeout race on 192.168.2.110).
+    # OpenVPN "alive" = process present + tun0 addressed.
+    if pgrep openvpn >/dev/null 2>&1 && \
+       ip -4 addr show tun0 2>/dev/null | grep -q "inet "; then
+        logger -t "$NAME" "start_service: OpenVPN stack already up, no-op"
+        return 0
+    fi
+
+    get_config
+
+    # ⚠️ The component pull must precede the provider gate; it does not depend on provider readiness (field-measured:
+    #    behind the gate, freshly flashed unconfigured machines could never pull components).
+    [ -x /usr/sbin/freewrt-components ] && /usr/sbin/freewrt-components
+
+    # Wireless country code no longer runs here: at boot the WAN is usually not up yet and probing would fail;
+    # the procd interface trigger (ifup wan) in service_triggers handles it instead.
+
+    # Provider not ready (no config uploaded / no credentials filled): do not start the tunnel. The watchdog re-judges every round; a config change starts it at once.
+    if ! provider_ready; then
+        logger -t "$NAME" "服务商 $(provider_name) 未就绪（缺配置），隧道不起"
+        return 1
+    fi
+
+    mkdir -p /var/log /etc/freewrt /tmp/freewrt
+
+    # If local DNS still points at a dead old upstream, switch it back to WAN first: resolving the OpenVPN server hostname below depends on it.
+    if ! nslookup -timeout=3 example.com 127.0.0.1 >/dev/null 2>&1; then
+        logger -t "$NAME" "Local DNS unreachable before start, reverting to WAN DNS"
+        teardown_dns
+    fi
+
+    # OpenVPN is the only main tunnel, no fallback. Site-issued OpenVPN region lists are no longer consulted;
+    # a missing binary or unrenderable config fails the start, logs, and the watchdog retries next round —
+    # there is no fallback of any kind.
+    FREEWRT_TRANSPORT=openvpn
+    ensure_openvpn_binary || {
+        logger -t "$NAME" "没有可用的 openvpn — 隧道起不来"
+        return 1
+    }
+    render_ovpn_conf || {
+        logger -t "$NAME" "OpenVPN 配置生成失败（服务商 provider_ovpn 失败）— 隧道起不来"
+        return 1
+    }
+
+    local connect_host
+    connect_host=$(ovpn_conf_remotes | head -1)
+
+    # Bypass routes need the server hostname resolved first. On cold boot DHCP DNS may not be ready; wait up to 60 s.
+    # Unresolvable: let the watchdog retry next round, rather than let the /1 routes swallow server packets once the tunnel is up.
+    local remote_host dns_ready=0 dns_i=0
+    for remote_host in $(ovpn_conf_remotes); do
+        case "$remote_host" in
+            *[!0-9.]*|'') ;;
+            *) dns_ready=1; break ;;
+        esac
+    done
+    while [ "$dns_ready" != 1 ] && [ "$dns_i" -lt 20 ]; do
+        for remote_host in $(ovpn_conf_remotes); do
+            case "$remote_host" in
+                *[!0-9.]*|'') nslookup -timeout=3 "$remote_host" >/dev/null 2>&1 && { dns_ready=1; break; } ;;
+            esac
+        done
+        [ "$dns_ready" = 1 ] && break
+        sleep 3
+        dns_i=$((dns_i + 1))
+    done
+    if [ "$dns_ready" != 1 ]; then
+        logger -t "$NAME" "DNS not ready for OpenVPN server after 60s — letting watchdog retry"
+        return 1
+    fi
+
+    # Bypass routes for the OpenVPN server's IPs — must ALWAYS go direct via
+    # WAN, never via tun0. Without these, `0.0.0.0/1 dev tun0` (installed
+    # below once tun0 is up) swallows OpenVPN's own packets to the server,
+    # and it can never reconnect — textbook chicken-and-egg.
+    # replace (not add) so reboot/restart re-applies cleanly.
+    local wan_gw wan_dev
+    wan_gw=$(ip route show default 2>/dev/null | awk '/default/ {print $3; exit}')
+    wan_dev=$(ip route show default 2>/dev/null | awk '/default/ {print $5; exit}')
+    if [ -n "$wan_gw" ] && [ -n "$wan_dev" ]; then
+        ovpn_bypass_routes "$wan_gw" "$wan_dev" $(ovpn_conf_remotes)
+    fi
+
+    # Pre-upgrade legacy transport instances (hysteria+tun2socks, sing-box): have procd remove them and wait for
+    # the old processes to truly exit before declaring the OpenVPN instance. See _retire_other_transports.
+    # ⚠️ This must sit after the last `return 1` (the OpenVPN gates above): between here and setting
+    #    FREEWRT_INSTANCES_DECLARED=1 below there must be no early return, or the old tunnel is removed
+    #    while the new instance never reaches procd.
+    _retire_other_transports "$FREEWRT_TRANSPORT"
+
+    # Field fix (four hard reboots): deleting tun0 while a tunnel process still holds it makes its read loop spin
+    # at thousands of "read tun: not pollable" lines per second, exhausting memory in tens of seconds until the
+    # hardware watchdog resets the box. So tun0 is deleted only here: legacy transports' instances were already
+    # removed from procd by _retire_other_transports, and this transport's own old instance is removed here too
+    # (same-transport restart), both awaited before the interface is deleted. Removal goes through procd, not a
+    # direct kill — otherwise respawn starts a new process 5 s later, exactly under the interface deletion.
+    _retire_instance "$FREEWRT_TRANSPORT" "同传输重启"
+    ip link delete tun0 2>/dev/null
+
+    # One process does it all: OpenVPN creates tun0 and does the crypto itself. procd respawn is on (back within 5 s).
+    #
+    # ⚠️ Clean up fully before starting, and the order matters (both halves measured the hard way):
+    #
+    # 1) Kill a still-running process first. With an unchanged instance definition procd **does not restart it**,
+    #    and the `ip link delete tun0` below then deletes its interface — the dead end "process alive, tun0
+    #    gone", tunnel down forever.
+    # 2) Then delete the stale interface. Otherwise the new instance gets EEXIST adding its address, and
+    #    ovpn-dco reports "ifindex does not match any interface" and exits fatally.
+    if pgrep openvpn >/dev/null 2>&1; then
+        killall openvpn 2>/dev/null
+        sleep 2
+    fi
+    ip link delete tun0 2>/dev/null
+    procd_open_instance openvpn
+    procd_set_param command /usr/sbin/openvpn --config /etc/freewrt/freewrt.ovpn
+    procd_set_param respawn 5 5 0
+    procd_set_param stdout 1
+    procd_set_param stderr 1
+    procd_close_instance
+    # Direction by exit hostname: cn.* is a foreign router reaching back; everything else is a domestic router going out.
+    case "$(effective_region)" in
+        cn) logger -t "$NAME" "Starting OpenVPN client → ${connect_host}（回国线路）" ;;
+        *)    logger -t "$NAME" "Starting OpenVPN client → ${connect_host}（出海线路）" ;;
+    esac
+
+    # Instances declared. _start_service_procd submits the instance set to procd only when this flag is 1
+    # (an early return must never submit an empty set; see _procd_should_send).
+    FREEWRT_INSTANCES_DECLARED=1
+
+    # Poll for tun0 to get its address — OpenVPN creates the device before
+    # the handshake completes. If the poll expires, freewrt-watchdog's 30s
+    # watchdog reinstates the default routes as soon as it comes up.
+    #
+    # 7>&- 8>&- closes inherited start/restart lock fds in this background
+    # subshell. Without these, the 30-60s poll holds /var/lock/freewrt-*.lock
+    # open long after start_service returns, blocking subsequent restart()
+    # calls with "restart already in progress, skipping" until the poll
+    # exits — observed as a recovery deadlock on R6100 (2026-05-03).
+    ( exec 7>&- 8>&-
+      i=0
+      # Wait up to 300 s (field case: ghost sessions held all slots and OpenVPN took over two minutes of AUTH_FAILED
+      # before passing; giving up at 30 s left routes/split/DNS uninstalled, and when tun0 later connected the LAN stayed silently direct).
+      while [ "$i" -lt 300 ]; do
+          # OpenVPN creates the device before assigning its address; waiting only for the device misjudges "up",
+          # and route installation and DNS probing then all miss. Wait for the address.
+          ip -4 addr show tun0 2>/dev/null | grep -q "inet " && break
+          sleep 1
+          i=$((i + 1))
+      done
+      if ip link show tun0 >/dev/null 2>&1; then
+          ip link set tun0 up 2>/dev/null
+          # The in-tunnel DNS landing point is self-derived by set_tunnel_dns_target (tunnel peer:53).
+          set_tunnel_dns_target
+          logger -t "$NAME" "隧道就绪，隧道内 DNS → $TUNNEL_DNS_HOST:$TUNNEL_DNS_PORT"
+          ip route add 0.0.0.0/1 dev tun0 2>/dev/null
+          ip route add 128.0.0.0/1 dev tun0 2>/dev/null
+          local split_mode country dns_upstream
+          split_mode=$(uci -q get freewrt.vpn.split_mode || echo forward)
+          # "Split off" (split_tunnel=0) must stay off: unconditional enable on every connect used to resurrect
+          # split routing turned off in LuCI at the next reconnect. When off, disable — withdraw split rules only; the /1 pair above stays = everything via the tunnel.
+          if [ "$(uci -q get freewrt.vpn.split_tunnel || echo 1)" = "0" ]; then
+              /usr/sbin/freewrt-vpn-routing disable
+          elif [ "$split_mode" = "reverse" ]; then
+              # reverse: server-country IPs go through VPN (so user picks up
+              # that country's egress).
+              country=$(effective_region)
+              if [ -n "$country" ]; then
+                  /usr/sbin/freewrt-vpn-routing enable "$country" reverse
+              else
+                  logger -t "$NAME" "反向分流缺地区代码（freewrt.vpn.region 与 exitsel region 都为空）— 分流规则保持不动"
+              fi
+          elif [ "$split_mode" = "forward" ]; then
+              # forward: router-location IPs stay on direct WAN, the rest
+              # goes through VPN. Use the auto-detected router country, not
+              # the static uci vpn.country (which is a server-side hint).
+              country=$(/usr/sbin/freewrt-country-ips get-country 2>/dev/null)
+              [ -z "$country" ] && country="$(uci -q get freewrt.vpn.country || echo cn)"
+              /usr/sbin/freewrt-vpn-routing enable "$country" forward
+          fi
+          # Split policy loaded. Probe in-tunnel DNS before switching dnsmasq's upstream: pointing it at a
+          # still-forming tunnel blacks out the whole LAN's DNS at once. Once a second, up to 30 s.
+          local dns_wait=0
+          while [ "$dns_wait" -lt 30 ]; do
+              nslookup -timeout=2 -port="$TUNNEL_DNS_PORT" example.com "$TUNNEL_DNS_HOST" \
+                  >/dev/null 2>&1 && break
+              sleep 1
+              dns_wait=$((dns_wait + 1))
+          done
+          if [ "$dns_wait" -ge 30 ]; then
+              # ⚠️ The upstream **must really switch back to WAN** here. Logging alone left the previous round's
+              # tunnel upstream in UCI — LAN resolution fully dark, and the tunnel itself unable to restart for
+              # lack of server resolution (circular). configure_dns probes on its own and falls back to WAN DNS when unreachable.
+              configure_dns >/dev/null
+              logger -t "$NAME" "隧道 DNS($TUNNEL_DNS_HOST:$TUNNEL_DNS_PORT) 30s 未就绪 — 已切回 WAN DNS，下个 watchdog tick 重试"
+          else
+              logger -t "$NAME" "隧道 DNS 就绪，用时 ${dns_wait}s"
+              dns_upstream=$(configure_dns)
+              logger -t "$NAME" "DNS upstream set to $dns_upstream"
+          fi
+          logger -t "$NAME" "VPN started"
+          # Clean up hysteria-era leftover components and config (frees about 7 MB).
+          cleanup_hysteria_leftovers
+      else
+          logger -t "$NAME" "tun0 did not come up in 300s"
+      fi
+    ) &
+}
+
+stop_service() {
+    get_config
+
+    /usr/sbin/freewrt-vpn-routing disable 2>/dev/null
+
+    # Field fix: remove all tunnel instances via procd first and wait for the processes to exit — a direct kill
+    # let procd respawn a new process 5 s later, and start_service then deleted tun0 right under it (see the
+    # tun0-deletion comment in start_service). The kills below remain as backstop (under bats' mock mode
+    # _retire_instance does nothing). The singbox, hysteria and tun2socks instance names stay: routers still
+    # running those cancelled transports have them registered in procd and must be able to remove them.
+    local inst
+    for inst in singbox openvpn hysteria tun2socks; do
+        _retire_instance "$inst" "停止隧道"
+    done
+
+    # Backstop cleanup for pre-upgrade hysteria/hev processes (new firmware never starts them).
+    killall hysteria 2>/dev/null
+    killall hev-socks5-tunnel 2>/dev/null
+    sleep 1
+
+    ip route del 0.0.0.0/1 dev tun0 2>/dev/null
+    ip route del 128.0.0.0/1 dev tun0 2>/dev/null
+    ip link delete tun0 2>/dev/null
+
+    # Skip the DNS teardown during restart — start_service will re-apply the
+    # correct upstream via configure_dns. Avoiding this intermediate
+    # dnsmasq restart preserves the 10k-entry cache across the restart window
+    # and prevents LAN clients from seeing a "DNS down" blip.
+    [ "$FREEWRT_VPN_SKIP_TEARDOWN" = "1" ] || teardown_dns
+
+    rm -f /var/run/freewrt-stunnel.pid
+    # Clear LuCI op-lock + routing lock here as a backstop. A LuCI write
+    # endpoint that triggered restart and crashed mid-call would otherwise
+    # leave /tmp/freewrt-luci-busy stuck until OP_LOCK_TIMEOUT expires; same
+    # for freewrt-vpn-routing's lock if that script SIGKILL'd. Stop is the
+    # natural quiescence point — no operation should be in flight.
+    rm -f /tmp/freewrt-luci-busy /tmp/freewrt-routing.lock
+
+    logger -t "$NAME" "VPN stopped"
+}
+
+# busybox flock supports only [-sxun], **no -w** (field lesson: `flock -w 25 9` returned 1 at once while the log
+# falsely claimed "lock held 25 s", and every router's watchdog exited, leaving nobody on watch).
+# Bounded waiting is implemented here by polling with -n.
+# Usage: flock_wait <fd> <seconds>; returns 0 with the lock held.
+flock_wait() {
+    local fd="$1" max="$2" i=0
+    while [ "$i" -lt "$max" ]; do
+        flock -n "$fd" && return 0
+        sleep 1
+        i=$((i+1))
+    done
+    return 1
+}
+
+# ── Submitting the instance set to procd (field failure) ─────────────
+#
+# Under USE_PROCD, procd_open_instance/procd_close_instance only assemble JSON in shell memory;
+# procd_close_service (ubus call service set) is what hands it to procd. rc.common's start() wraps
+# start_service in procd_open_service … procd_close_service, but our own restart()/reload_service() go
+# through _restart_locked, which used to call start_service **bare** — the assembled JSON was never sent,
+# and procd's registered instance set never changed on restart.
+# (kept with the block above)
+#
+# Normally invisible, because same-transport restarts ride "kill process -> procd restarts from the old
+# registration -> reads the newly rendered config". The moment a restart switched transports, the new
+# instance did not exist: in the field, openvpn -> `uci set freewrt.vpn.transport=singbox` + restart logged
+# "Starting sing-box tunnel" while procd still held only openvpn (same PID), the singbox branch deleted
+# tun0, and the whole router was offline until rollback.
+#
+# The wrapping matches rc.common's (openwrt-25.12) rc_procd:
+#   procd_open_service "$(basename ${basescript:-$initscript})" "$initscript"
+#   start_service
+#   procd_close_service set
+# The one difference: with no instances declared, start_service **does not submit** (see _procd_should_send).
+
+# The service name in procd, the same expression rc.common's rc_procd uses.
+_procd_svc_name() {
+    basename "${basescript:-${initscript:-$NAME}}"
+}
+
+# start_service sets this to 1 only after all transport branches have declared their instances.
+FREEWRT_INSTANCES_DECLARED=0
+
+# Whether to submit the instance set start_service assembled to procd. $1 = FREEWRT_INSTANCES_DECLARED.
+#
+# ⚠️ Submit only when instances were truly declared. start_service has a dozen-plus early returns (provider
+#    not ready, config render failure, DNS not ready, another start running, stack already healthy…), and
+#    on those paths the instance set is **empty**; procd receiving an empty set stops every existing
+#    instance (service set vlist_updates/vlist_flushes instances). One site hiccup would let every router's
+#    own restart cut its tunnel. Not submitting = keep the existing registration, as before the fix.
+_procd_should_send() {
+    [ "$1" = "1" ]
+}
+
+# Replaces the bare start_service call on the restart/reload path. Returns start_service's return code.
+_start_service_procd() {
+    local ret
+    FREEWRT_INSTANCES_DECLARED=0
+    # Outside rc.common (bats sourcing this file directly) there are no procd functions; call directly as before.
+    if ! type procd_open_service >/dev/null 2>&1 || \
+       ! type procd_close_service >/dev/null 2>&1; then
+        start_service
+        return
+    fi
+    procd_open_service "$(_procd_svc_name)" "$initscript"
+    start_service
+    ret=$?
+    if _procd_should_send "$FREEWRT_INSTANCES_DECLARED"; then
+        procd_close_service set
+    else
+        # Discard the half-assembled JSON (in procd's namespace); do not send it.
+        type _procd_call >/dev/null 2>&1 && _procd_call json_cleanup
+        logger -t "$NAME" "start_service 未声明隧道实例（rc=$ret）— 不向 procd 提交，保留现有注册"
+    fi
+    return $ret
+}
+
+# Before starting OpenVPN ($1): which procd instances belong to other transports and must be removed.
+# singbox and hysteria+tun2socks are cancelled transports, kept on the list only to remove pre-upgrade registrations.
+_stale_instances() {
+    case "$1" in
+        openvpn) echo "singbox hysteria tun2socks" ;;
+    esac
+}
+
+# The pgrep -f pattern for an instance's process (exact to the command line; never hits other openvpn/sing-box processes).
+_instance_pattern() {
+    case "$1" in
+        openvpn)   echo "[o]penvpn --config /etc/freewrt/freewrt.ovpn" ;;
+        singbox)   echo "[s]ing-box run -c /etc/freewrt/sb-tunnel.json" ;;
+        hysteria)  echo "[h]ysteria client -c /etc/freewrt/hysteria-client.yaml" ;;
+        tun2socks) echo "[h]ev-socks5-tunnel /etc/freewrt/hev-tun.yaml" ;;
+    esac
+}
+
+# Switching transports: have procd delete the old instance first (deleted means never respawned), then wait
+# for the old process to truly exit; only then does the caller delete the stale tun0 and declare the new instance.
+#
+# Why procd_close_service's flush alone is not enough: handling a service set, procd **starts new instances
+# before stopping old ones** (service_update adds, then vlist_flushes). Old and new processes would fight
+# over the tun0 name, and openvpn (ovpn-dco especially) deletes its interface by name on exit — possibly
+# deleting the tun0 sing-box just created.
+#
+# On a same-transport restart the other transports are neither registered nor running; do nothing here (no
+# ubus delete request, so procd's log stays free of "instance not found" spam).
+_retire_other_transports() {
+    local keep="$1" inst
+    [ "$FREEWRT_VPN_MOCK" = "1" ] && return 0
+    for inst in $(_stale_instances "$keep"); do
+        _retire_instance "$inst" "换传输 → $keep"
+    done
+}
+
+# Remove instance $1 from procd (never respawned afterwards) and wait for its process to truly exit. $2 = log prefix.
+# Neither registered nor running: do nothing.
+_retire_instance() {
+    local inst="$1" why="$2" svc list pat running i
+    [ "$FREEWRT_VPN_MOCK" = "1" ] && return 0
+    svc=$(_procd_svc_name)
+    pat=$(_instance_pattern "$inst")
+    list=$(ubus call service list "{\"name\":\"$svc\"}" 2>/dev/null)
+    running=$(echo "$list" | jsonfilter -e "@['$svc'].instances['$inst'].running" 2>/dev/null)
+    if [ -n "$running" ]; then
+        logger -t "$NAME" "$why：从 procd 移除旧实例 $inst"
+        # Subshell: procd_kill json_inits procd's namespace; calling it directly would clobber the instance set
+        # the outer procd_open_service is assembling.
+        ( procd_kill "$svc" "$inst" ) >/dev/null 2>&1
+    elif pgrep -f "$pat" >/dev/null 2>&1; then
+        # Leftover process not under procd (never respawned): TERM it directly.
+        logger -t "$NAME" "$why：结束未注册的残留进程 $inst"
+        kill $(pgrep -f "$pat") 2>/dev/null
+    else
+        return 0
+    fi
+    # procd sends SIGTERM and adds SIGKILL after 5 s; wait 7 s here, then backstop ourselves.
+    i=0
+    while [ "$i" -lt 7 ] && pgrep -f "$pat" >/dev/null 2>&1; do
+        sleep 1
+        i=$((i + 1))
+    done
+    if pgrep -f "$pat" >/dev/null 2>&1; then
+        kill -9 $(pgrep -f "$pat") 2>/dev/null
+        sleep 1
+    fi
+}
+
+RESTART_LOCK="${FREEWRT_RESTART_LOCK:-/var/lock/freewrt-restart.lock}"
+RESTART_DONE="${FREEWRT_RESTART_DONE:-/var/lock/freewrt-restart.done}"   # when the last restart finished; ensure judges "just restarted" by it
+RESTART_OWNER=/var/lock/freewrt-restart.owner
+RESTART_PENDING=/var/lock/freewrt-restart.pending
+# Age cap past which the lock holder counts as stuck. A normal restart takes at most ~90 s
+# (60 s DNS wait + 30 s tun0 wait in start_service); leave ample margin.
+RESTART_MAX_HOLD=300
+
+# Rewritten after field failures. The original did `exec 8>&-` on entry, deliberately dropping the lock, on the
+# theory that "a crashed holder wedges fd 8 forever". **That judgement was wrong**: the kernel releases flock
+# automatically when the holding process exits, so a crash never leaves a stuck lock; what actually stuck was
+# a holder alive but blocked in a 60 s wait.
+#
+# Dropping the lock cost plenty, though: a second restart could slip through, run stop_service, and cut the
+# tunnel the first had just built. A few quick region clicks in LuCI hit this — field log: each click
+# interrupted the previous tunnel, and the user saw "connects, then drops". (The same spot was patched once
+# before for the same reason.)
+#
+# Now: the lock spans the whole stop+start; concurrent callers **perform no action**, only registering a
+# pending marker. When the current run finishes it reruns once per the marker, coalescing rapid clicks into "once + at most once more".
+_restart_locked() {
+    while :; do
+        echo $$ > "$RESTART_OWNER"
+        FREEWRT_VPN_SKIP_TEARDOWN=1
+        stop_service
+        FREEWRT_VPN_SKIP_TEARDOWN=0
+        sleep 1
+        # ⚠️ Never call start_service bare: see _start_service_procd (field failure).
+        _start_service_procd
+        rm -f "$RESTART_OWNER"
+
+        # Coalesce: a new request arrived during this run (the user clicked a region again) — rerun once,
+        # however many arrived. Requests arriving during the rerun keep draining the pending marker; it must
+        # not linger on disk for some later, unrelated restart to consume.
+        [ -f "$RESTART_PENDING" ] || break
+        rm -f "$RESTART_PENDING"
+        logger -t "$NAME" "重启期间收到新请求，合并后补跑一次"
+    done
+    date +%s > "$RESTART_DONE"
+}
+
+# Take the lock; if unavailable, register pending and exit (never run stop_service).
+# The one lock-stealing case: the holder is alive past RESTART_MAX_HOLD, i.e. stuck.
+_restart_entry() {
+    if flock -n 8; then
+        _restart_locked
+        return 0
+    fi
+    # Lock unavailable. Steal it in exactly one case: the holder is alive past RESTART_MAX_HOLD, i.e. stuck.
+    local owner age
+    owner=$(cat "$RESTART_OWNER" 2>/dev/null)
+    if [ -n "$owner" ] && kill -0 "$owner" 2>/dev/null; then
+        age=$(( $(awk '{print int($1)}' /proc/uptime 2>/dev/null || echo 0) - \
+                $(( $(awk '{print $22}' "/proc/$owner/stat" 2>/dev/null || echo 0) / 100 )) ))
+        if [ "$age" -ge "$RESTART_MAX_HOLD" ]; then
+            logger -t "$NAME" "restart 持有者 pid $owner 已卡住 ${age}s，接管"
+            kill -9 "$owner" 2>/dev/null
+            sleep 1
+            flock_wait 8 10 || { logger -t "$NAME" "取重启锁超时，放弃本次"; return 0; }
+            _restart_locked
+            return 0
+        fi
+    fi
+    # Every other case — including the race "holder just took the lock and has not written the owner file yet" —
+    # only registers pending and does nothing. Never take the stop_service path here: that is the road that
+    # cuts the tunnel someone else just built.
+    touch "$RESTART_PENDING"
+    logger -t "$NAME" "restart 正在进行，本次登记为待办、不重复执行"
+    return 0
+}
+
+service_triggers() {
+    # Wireless country code: run freewrt-wifi-country on every WAN up (including the boot-time dial-up).
+    # A procd interface trigger, not an /etc/hotplug.d file: the script channel updates only
+    # /usr/sbin/freewrt-* and /etc/init.d/freewrt-*, while hotplug files travel with firmware only, so
+    # installed machines would never receive them. procd registers triggers at the end of every start,
+    # regardless of whether start_service returned early at the provider gate.
+    procd_add_interface_trigger "interface.*.up" wan /usr/sbin/freewrt-wifi-country
+}
+
+# restart and reload (rc.common's reload() -> reload_service) share one path,
+# _restart_entry -> _restart_locked -> _start_service_procd, all submitting the instance set to procd.
+reload_service() {
+    ( _restart_entry ) 8>"$RESTART_LOCK"
+}
+
+restart() {
+    ( _restart_entry ) 8>"$RESTART_LOCK"
+}
+
+# For callers that only want "the tunnel up" (boot(), the watchdog finding the tunnel process dead): with a
+# restart already running, leave it to that restart and **register no pending**. Restart's "rerun once if a
+# request arrived mid-run" serves config-changing callers (region switches, exitsel rechecks); counting
+# tunnel-raising requests as pending too caused an extra full restart at boot (field case: the watchdog's
+# first beat and boot() fired back to back, and the just-connected tunnel was rebuilt from scratch, split
+# routing off about 13 s longer). The lock is only probed in a subshell and released at once before calling
+# restart — a caller holding the lock into restart gets refused by itself. A just-finished restart also
+# counts as "someone is raising it": within 30 s of a finish, do not raise again; if that run truly failed to raise the tunnel, the watchdog's next round (30 s on) retries naturally.
+ENSURE_SETTLE=30
+ensure() {
+    local done_at ago
+    if ! ( flock -n 8 ) 8>"$RESTART_LOCK"; then
+        logger -t "$NAME" "restart 正在进行，交给它把隧道拉起来（不登记待办）"
+        return 0
+    fi
+    done_at=$(cat "$RESTART_DONE" 2>/dev/null || echo 0)
+    ago=$(( $(date +%s) - ${done_at:-0} ))
+    if [ "$ago" -ge 0 ] && [ "$ago" -lt "$ENSURE_SETTLE" ]; then
+        logger -t "$NAME" "上一次 restart ${ago}s 前刚做完，先让它把隧道拉起来（不重启）"
+        return 0
+    fi
+    restart
+}
+
+dnsfix() {
+    get_config 2>/dev/null
+    configure_dns >/dev/null
+}
+
+status() {
+    # With USE_PROCD=1, rc.common overrides this function with procd's own
+    # wrapper (which prints just "running"). Keep this for the direct-invoke
+    # case and for shells without procd — it's never the LuCI code path.
+    if pgrep openvpn >/dev/null && \
+       ip -4 addr show tun0 2>/dev/null | grep -q "inet "; then
+        echo "VPN is running"
+        echo "Provider: $(provider_name)"
+        return 0
+    fi
+    echo "VPN is not running"
+    return 1
+}
+
+# Break dnsmasq's self-lock: UCI persists the previous session's in-tunnel DNS upstream, and with the tunnel
+# down that is a circular dependency — OpenVPN needs name resolution to connect -> asks dnsmasq -> dnsmasq
+# asks only in-tunnel DNS -> unreachable. freewrt-watchdog restarts freewrt-vpn exactly on DNS probe failure,
+# amplifying a transient fault into a permanent deadlock (field-measured twice). Both restart and cold boot
+# must unlock; see start_service/boot. The test is split out so bats can pin it directly. Returns 0 = self-locked, unlock needed.
+#
+#   OpenVPN -> tunnel peer 172.31.x.x#53 (main instance 172.31.0.1 / router instance 172.31.1.1)
+#   Pre-upgrade leftovers: hysteria's 127.0.0.1#5354, sing-box's 5355/5356 (for first-round cleanup after upgrade)
+#
+# ⚠️ Do not match on TUNNEL_DNS_PORT: it is always 53 now and would misjudge other private "x#53" DNS as self-lock.
+dns_is_self_locked() {
+    local cur="${1:-$(uci -q get dhcp.@dnsmasq[0].server 2>/dev/null)}"
+    [ -n "$cur" ] || return 1
+    case "$cur" in
+        172.31.*)             return 0 ;;   # OpenVPN tunnel range
+        *"#5354"|*"#5354 "*|*"#5355"|*"#5356")  return 0 ;;   # upstreams left by cancelled hysteria / sing-box
+    esac
+    return 1
+}
+
+unbrick_dns() {
+    [ "$FREEWRT_VPN_MOCK" = "1" ] && return 0
+    # Act only on true self-lock; otherwise every start reloads dnsmasq for nothing.
+    dns_is_self_locked || return 0
+    uci -q delete dhcp.@dnsmasq[0].server
+    uci -q delete dhcp.@dnsmasq[0].allservers
+    uci set dhcp.@dnsmasq[0].noresolv='0'
+    uci set dhcp.@dnsmasq[0].resolvfile='/tmp/resolv.conf.d/resolv.conf.auto'
+    uci commit dhcp
+    /etc/init.d/dnsmasq reload >/dev/null 2>&1 || \
+        /etc/init.d/dnsmasq restart >/dev/null 2>&1
+    logger -t "$NAME" "unbricked dnsmasq → WAN DHCP DNS（隧道通了 configure_dns 会切回）"
+}
+
+boot() {
+    # Cold boot unlocks the same way — one shared implementation with the restart path; see unbrick_dns.
+    unbrick_dns
+
+    # IPv6 on the WAN, IPv4-only LAN. Installed machines receiving new scripts via the component channel never
+    # rerun uci-defaults, so migration happens here once per boot (idempotent: consistent config reloads nothing).
+    # Before the tunnel comes up, synchronously: 10 s later ensure raises the tunnel, and by the time OpenVPN
+    # renders its config, wan6 and the egress allowlist are in place; ahead of the auto-login early return, so a freshly flashed machine's first boot does it too. Switch: uci freewrt.vpn.wan_ipv6 (default on; 0 = machine-wide v6 off).
+    [ -f /usr/sbin/freewrt-wan-ipv6 ] && /bin/sh /usr/sbin/freewrt-wan-ipv6 apply </dev/null >/dev/null 2>&1
+
+    # Cold boot: let the network settle 10 s, then raise the tunnel; provider not ready, do not raise — the watchdog takes over once the config is complete.
+    # ensure, not restart: freewrt-daemon's (START=98) watchdog first beat is usually already raising the tunnel,
+    # and another restart would register as pending and rebuild everything right after connecting.
+    ( sleep 10
+      provider_ready || exit 0
+      /etc/init.d/freewrt-vpn ensure
+    ) </dev/null >/dev/null 2>&1 &
+}

@@ -1,0 +1,133 @@
+#!/bin/sh
+# freewrt-daemon: the router's only resident daemon. The five former residents — the freewrt-rmesh loop,
+# the freewrt-watchdog, freewrt-assist, freewrt-sta-keepalive and check-update — are merged into this one.
+#
+# One beat every 10 seconds, calling each script's `tick` in turn. Each tick runs one round and returns;
+# whether it acts is its own call, by timestamp file (watchdog 30 s, exitsel 60 s, rmesh slow jobs 300 s).
+# No second period layer here: two stacked whole-second gates make a 60 s period slip to 90 s now and then.
+# Only check-update has no tick; it is called once a day from here. Provider periodic jobs run from /usr/lib/freewrt/tick.d/ (see beat); the core ships it empty.
+# Every tick has a timeout (routers have no timeout command; run_to guards it). A stuck tick is killed and logged, never blocking the others.
+# If the component channel replaces this script, exec self; ticks are fresh processes each beat, so they pick up new code naturally.
+TAG=freewrt-daemon
+RUN="${FREEWRT_DAEMON_RUN:-/var/run/freewrt-daemon}"
+SBIN="${FREEWRT_DAEMON_SBIN:-/usr/sbin}"
+INITD="${FREEWRT_DAEMON_INITD:-/etc/init.d}"
+ET_CORE="${FREEWRT_DAEMON_ET:-/usr/bin/easytier-core}"
+SELF="$SBIN/freewrt-daemon"
+BEAT=10
+# The watchdog gets 180 s: its component-update path waits up to 120 s after restarting freewrt-vpn before judging it dead (once a day).
+TO_WATCHDOG="${FREEWRT_DAEMON_TO_WATCHDOG:-${FREEWRT_DAEMON_TO_AUTH:-180}}"
+TO_RMESH=120
+TO_STA=60
+# Per-run cap for provider tick.d scripts (docs/provider.md: run every beat, 20 s each).
+TICKD="${FREEWRT_DAEMON_TICKD:-/usr/lib/freewrt/tick.d}"
+TO_TICKD="${FREEWRT_DAEMON_TO_TICKD:-20}"
+TO_UPDATE=120
+TO_WAN6=30
+
+log() { logger -t $TAG "$*"; }
+
+fp() { md5sum "$SELF" 2>/dev/null | cut -d' ' -f1; }
+
+due() {  # $1=name $2=period seconds; when due, record now and return 0
+    local f="$RUN/$1.last" now
+    now=$(date +%s)
+    [ $((now - $(cat "$f" 2>/dev/null || echo 0))) -ge "$2" ] || return 1
+    echo "$now" > "$f"
+}
+
+# The guard is a background subshell: after the timeout it drops a marker, sends TERM, then KILL after 1 s.
+# The main flow only waits on the command itself, so fast ticks are not slowed; the guard is then reaped, and its trap kills its sleep too — no leftovers.
+run_to() {  # $1=timeout seconds $2...=command
+    local to="$1" p k mark
+    shift
+    "$@" </dev/null >/dev/null 2>&1 &
+    p=$!
+    mark="$RUN/.timeout.$p"
+    # TERM can land before sp=$! is set, and a killed sleep may not be gone yet when the trap returns:
+    # flag it, kill and reap the sleep wherever we are, so the guard never exits with its sleep still alive.
+    ( stop=; sp=
+      trap 'stop=1; [ -n "$sp" ] && kill $sp 2>/dev/null' TERM
+      sleep "$to" & sp=$!
+      [ -n "$stop" ] && kill $sp 2>/dev/null
+      wait $sp
+      [ -n "$stop" ] && { wait $sp 2>/dev/null; exit 0; }
+      : > "$mark"
+      kill "$p" 2>/dev/null; sleep 1; kill -9 "$p" 2>/dev/null ) </dev/null >/dev/null 2>&1 &
+    k=$!
+    wait "$p" 2>/dev/null
+    kill "$k" 2>/dev/null; wait "$k" 2>/dev/null
+    if [ -e "$mark" ]; then
+        rm -f "$mark"
+        log "$* 超过 ${to}s，已杀掉"
+    fi
+    return 0
+}
+
+# The component channel only adds files, never removes them: old resident daemons' init scripts remain, so stop and disable them here (idempotent, every start).
+# freewrt-rmesh loses only its loop instance: a full reload redeclares easytier (peer ports are rendered randomly, so parameters always change) and would drop the mesh briefly.
+retire_old() {
+    local s
+    for s in freewrt-assist freewrt-sta-keepalive freewrt-auth freewrt-update; do
+        [ -x "$INITD/$s" ] || continue
+        # Already disabled and not running = retired last time; on exec reload, do not stop/disable again and spam the log.
+        "$INITD/$s" enabled >/dev/null 2>&1 || "$INITD/$s" running >/dev/null 2>&1 || continue
+        "$INITD/$s" stop >/dev/null 2>&1
+        "$INITD/$s" disable >/dev/null 2>&1
+        log "已退役旧守护 $s"
+    done
+    if ubus call service list '{"name":"freewrt-rmesh"}' 2>/dev/null | grep -q '"loop"'; then
+        ubus call service delete '{"name":"freewrt-rmesh","instance":"loop"}' >/dev/null 2>&1
+        log "已退役旧守护 freewrt-rmesh loop"
+    fi
+    return 0
+}
+
+# Call check-update only while the component update channel is on: freewrt.update.url configured and the signature public key in place
+# (same test as freewrt-components; the channel is off by default and the core reports to no server).
+update_configured() {
+    [ -n "$(uci -q get freewrt.update.url 2>/dev/null)" ] && \
+        [ -r "${FREEWRT_UPDATE_PUB:-/etc/freewrt/update.pub}" ]
+}
+
+beat() {
+    local f
+    # Watchdog off switch: uci freewrt.main.watchdog (default on; troubleshooting must be able to really turn it off).
+    [ -x "$SBIN/freewrt-watchdog" ] && [ "$(uci -q get freewrt.main.watchdog)" != 0 ] && \
+        run_to "$TO_WATCHDOG" "$SBIN/freewrt-watchdog" tick
+    [ -x "$ET_CORE" ] && [ -x "$SBIN/freewrt-rmesh" ] && run_to "$TO_RMESH" "$SBIN/freewrt-rmesh" tick
+    [ -x "$SBIN/freewrt-sta-keepalive" ] && run_to "$TO_STA" "$SBIN/freewrt-sta-keepalive" tick
+    [ -x "$SBIN/check-update" ] && update_configured && due update 86400 && run_to "$TO_UPDATE" "$SBIN/check-update"
+    # WAN IPv6: only refresh runtime state (LAN interface v6 off, v6 egress allowlist table); it judges its own 60 s cadence.
+    # If this boot never applied it via freewrt-vpn boot(), do nothing (do not rework the network mid-boot when the component channel just swapped scripts).
+    [ -f "$SBIN/freewrt-wan-ipv6" ] && run_to "$TO_WAN6" /bin/sh "$SBIN/freewrt-wan-ipv6" tick
+    # Provider periodic jobs: every executable in tick.d runs once per beat (no arguments), capped at TO_TICKD seconds.
+    # The core ships the directory empty; provider check-ins, keepalives and rate limits live here, unknown to the core.
+    [ -d "$TICKD" ] || mkdir -p "$TICKD" 2>/dev/null
+    for f in "$TICKD"/*; do
+        [ -x "$f" ] && run_to "$TO_TICKD" "$f"
+    done
+    return 0
+}
+
+main() {
+    local base
+    mkdir -p "$RUN" "$TICKD"
+    retire_old
+    base=$(fp)
+    log "启动（指纹 ${base%${base#????????}}）"
+    while :; do
+        beat
+        # Exec via /bin/sh: reload works even if the script lost its exec bit (measured: a cp landing as 644 made exec fail with
+        # Permission denied, the daemon vanished, and procd respawn could not start it either).
+        [ "$(fp)" != "$base" ] && { log "脚本已更新，重新加载"; exec /bin/sh "$SELF"; }
+        sleep "$BEAT"
+    done
+}
+
+[ "$FREEWRT_DAEMON_MOCK" = 1 ] && return 0 2>/dev/null
+
+case "$1" in
+    once) mkdir -p "$RUN"; beat ;;
+    *) main ;;
+esac
